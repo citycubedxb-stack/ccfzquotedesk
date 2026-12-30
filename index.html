@@ -139,6 +139,7 @@ td input,td select{padding:5px 7px;font-size:14px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}.uchip{display:inline-flex;align-items:center;gap:2px;padding:3px 4px 3px 10px;border:1px solid var(--line);border-radius:99px;font-size:13.5px;background:var(--sunk)}.uchip .x{font-size:16px;padding:0 5px}
 .linkbtn{background:none;border:0;padding:0;color:var(--brand-ink);font:inherit;font-weight:600;cursor:pointer;text-decoration:underline}
 .fx{font-size:12px;color:var(--muted);font-weight:400}
+.po-Draft{background:var(--sunk);color:var(--muted)}.po-Pending{background:var(--warn-soft);color:var(--warn)}.po-Approved,.po-Sent{background:var(--info-soft);color:var(--info)}.po-Partly{background:var(--warn-soft);color:var(--warn)}.po-Received{background:var(--ok-soft);color:var(--ok)}.po-Cancelled{background:var(--bad-soft);color:var(--bad);text-decoration:line-through}
 @media (max-width:1100px){.editor{grid-template-columns:minmax(0,1fr)}.preview{position:static;max-height:none}.cols2{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:640px){.top .wrap{gap:8px}.who .nm{display:none}.panel{padding:14px}h1{font-size:19px}.grid{grid-template-columns:1fr 1fr}.grid .span2{grid-column:1/-1}input,select,textarea{font-size:16px}}
 @media (max-width:420px){.grid{grid-template-columns:1fr}}
@@ -187,6 +188,7 @@ const COMPANY_DEFAULTS={
   invPrefix:'INV', dueDays:30, invPayment:'Within 30 days of the invoice date', invClosing:'Thank you for your business.',
   ciPrefix:'CI', customsCode:'', ciDeclaration:'We hereby certify that this invoice shows the actual price of the goods described, that all particulars are true and correct, and that the goods are of the origin stated.'
 };
+Object.assign(COMPANY_DEFAULTS,{poPrefix:'PO',poPayment:'30 days from the date of your invoice',poDelivery:'Please quote our PO number on your delivery note and invoice.',poDeliverTo:'',poIntro:'Please supply the following items at the prices and terms below.',poClosing:'Please confirm this order and the delivery date by return email or WhatsApp.'});
 const INCOTERMS=['EXW','FCA','FAS','FOB','CFR','CIF','CPT','CIP','DAP','DPU','DDP'];
 const PORTS=['Jebel Ali Port, Dubai','Port Rashid, Dubai','Khalifa Port, Abu Dhabi','Saqr Port, Ras Al Khaimah','Khor Fakkan Port, Sharjah','Port Khalid, Sharjah','Fujairah Port','Dubai International Airport (DXB)','Al Maktoum Airport (DWC)','Sharjah Airport (SHJ)','Abu Dhabi Airport (AUH)','Hatta border, Dubai','Ghuwaifat border, Abu Dhabi'];
 const DEFAULT_UNITS=['Nos','Pcs','Set','Box','Carton','Pkt','Pallet','Roll','Bundle','Bag','Drum','Pair','Lot','Mtr','Sq.m','Cu.m','Kg','Ton','Ltr','Gallon','Hour','Day','Month','Trip','Job','Lump sum'];
@@ -210,7 +212,7 @@ const isInv=q=>!!q&&q.kind=='invoice';
 const booksLocked=q=>isInv(q)&&!!q.booksJobClosed;
 const LOCK_MSG='This invoice is completed in CityCube Books (job closed). It cannot be changed here. An admin can reopen the job in Books › Sales › this invoice › Reopen job. Corrections to an issued tax invoice should normally be made with a credit note in Books.';
 const isCom=q=>isInv(q)&&q.docType=='Commercial Invoice';
-const seriesOf=q=>isCom(q)?'ci':isInv(q)?'invoice':'quote';
+const seriesOf=q=>q&&q.kind=='po'?'po':isCom(q)?'ci':isInv(q)?'invoice':'quote';
 const curOf=q=>q&&q.cur&&q.cur.code?q.cur:AED_CUR;
 const rateOf=q=>curOf(q).code=='AED'?1:(+q.rate||0);
 const toAED=(q,n)=>(+n||0)*rateOf(q);
@@ -242,7 +244,7 @@ function words(n,cur=AED_CUR){
 }
 
 /* ---------- data store: shared (artifact db) or this browser only ---------- */
-const state={products:{},customers:{},quotes:{},staff:{},settings:{},counters:{},allowed:{}};
+const state={products:{},customers:{},quotes:{},staff:{},settings:{},counters:{},allowed:{},pos:{},suppliers:{}};
 let MODE='local',DB=null,USER=null,CAN_WRITE=true,ME=null,CONNECTING=true,AUTH=null,IS_ADMIN=false,PENDING_MSG='';
 const LKEY='citycube-quote-desk-v1';
 const local={data:lsGet(LKEY,{}),cbs:{},
@@ -308,9 +310,9 @@ async function uploadImage(file,max=640,type='image/jpeg'){
 }
 
 /* quote numbers: one sequence per year, guarded by a short lease so two people never get the same number */
-function numberUsed(kind,y,n){return Object.values(state.quotes).some(q=>seriesOf(q)==kind&&q.year==y&&q.seq==n)}
+function numberUsed(kind,y,n){return [...Object.values(state.quotes),...Object.values(state.pos||{})].some(q=>seriesOf(q)==kind&&q.year==y&&q.seq==n)}
 async function nextNumber(kind='quote'){
-  const y=new Date().getFullYear(),key=({invoice:'i',ci:'c'}[kind]||'q')+y;
+  const y=new Date().getFullYear(),key=({invoice:'i',ci:'c',po:'p'}[kind]||'q')+y;
   let n;
   if(MODE=='shared'){
     const ref=DB.collection('counters').doc(key);
@@ -330,15 +332,18 @@ const personName=id=>{if(!id)return '';const st=Object.values(state.staff).find(
 /* ---------- quote maths ---------- */
 function lineAmt(l,d=2){return rd((+l.qty||0)*(+l.price||0)*(1-(+l.disc||0)/100),d)}
 function calc(q){
-  const d=decOf(q);let sub=0,cost=0;for(const l of q.lines){sub+=lineAmt(l,d);cost+=(+l.qty||0)*(+l.cost||0)}
-  sub=rd(sub,d);const disc=rd(q.discType=='amt'?Math.min(sub,+q.disc||0):sub*(+q.disc||0)/100,d),net=rd(sub-disc,d),vat=isCom(q)?0:rd(net*(+q.vat||0)/100,d),total=rd(net+vat+(isCom(q)?(+q.freight||0)+(+q.insurance||0):0),d);
-  return {sub,disc,net,vat,total,cost:rd(cost,d),margin:rd(net-cost,d),pct:net?(net-cost)/net*100:0};
+  const d=decOf(q),com=isCom(q);let sub=0,vsub=0,cost=0;for(const l of q.lines){const a=lineAmt(l,d);sub+=a;if(!l.noVat)vsub+=a;cost+=(+l.qty||0)*(+l.cost||0)}
+  sub=rd(sub,d);vsub=rd(vsub,d);const disc=rd(q.discType=='amt'?Math.min(sub,+q.disc||0):sub*(+q.disc||0)/100,d),net=rd(sub-disc,d);
+  /* the overall discount is shared across lines in proportion to their value, so VAT is charged on the discounted value of the VAT lines only */
+  const taxable=com?0:(sub?rd(vsub*net/sub,d):0),nonTax=rd(net-taxable,d),vat=com?0:rd(taxable*(+q.vat||0)/100,d),total=rd(net+vat+(com?(+q.freight||0)+(+q.insurance||0):0),d);
+  return {sub,disc,net,taxable,nonTax,vat,total,cost:rd(cost,d),margin:rd(net-cost,d),pct:net?(net-cost)/net*100:0};
 }
 const validUntil=q=>addDays(q.date,q.validDays);
 const dueDate=q=>addDays(q.date,q.dueDays);
-const keyDate=q=>isInv(q)?dueDate(q):validUntil(q);
+const keyDate=q=>q&&q.kind=='po'?(q.deliveryDate||q.date):isInv(q)?dueDate(q):validUntil(q);
 const fmtAmt=(q,n)=>(curOf(q).code!='AED'?curOf(q).code+' ':'')+money(n,decOf(q));
 function flags(q){
+  if(isPO(q))return poFlags(q);
   const t=today(),f=[];
   if(isInv(q)){
     if(q.status=='Unpaid'){const dd=dueDate(q);if(dd<t)f.push(['bad','Overdue since '+fmtDate(dd)]);else if(dd<=addDays(t,3))f.push(['warn','Due '+fmtDate(dd)])}
@@ -360,7 +365,7 @@ function split(t,size,st,w){const m=meas();m.setFont('helvetica',st||'normal');m
 function tw(t,size,st){const m=meas();m.setFont('helvetica',st||'normal');m.setFontSize(size);return m.getTextWidth(pdfText(t))}
 
 function compose(q){
-  const s=SET(),c=calc(q),staff=state.staff[q.staffId]||null,pages=[],cur=curOf(q),dec=decOf(q),inv=isInv(q),fx=cur.code!='AED',M=n=>money(n,dec),com=isCom(q),sh=q.ship||{};let P,y;
+  const s=SET(),c=calc(q),staff=state.staff[q.staffId]||null,pages=[],cur=curOf(q),dec=decOf(q),inv=isInv(q),fx=cur.code!='AED',M=n=>money(n,dec),com=isCom(q),sh=q.ship||{},po=isPO(q),okPO=!po||poApproved(q);let P,y;
   const T=(str,x,yy,o={})=>P.push(Object.assign({k:'t',s:pdfText(str),x,y:yy,size:9,st:'normal',color:COL.ink,align:'left'},o));
   const LN=(x1,y1,x2,y2,w=.5,color=COL.rule)=>P.push({k:'l',x1,y1,x2,y2,w,color});
   const RECT=(x,yy,w,h,fill)=>P.push({k:'r',x,y:yy,w,h,fill});
@@ -380,17 +385,18 @@ function compose(q){
 
   /* parties */
   const cu=q.cust||{};let ly=y;
-  label(com?'Buyer':inv||q.docType=='Proforma Invoice'?'Bill to':'Prepared for',L,ly);ly+=14;
+  label(po?'Supplier':com?'Buyer':inv||q.docType=='Proforma Invoice'?'Bill to':'Prepared for',L,ly);ly+=14;
   split(cu.name||'Customer name',11,'bold',250).forEach(t=>{T(t,L,ly,{size:11,st:'bold',color:COL.navy});ly+=13});
   split(cu.addr,9,'normal',250).forEach(t=>{if(t){T(t,L,ly,{size:9,color:COL.grey});ly+=11.5}});
   const extra=[];if(cu.trn)extra.push('TRN: '+cu.trn);if(cu.attn)extra.push('Attn: '+cu.attn);
   const ce=[cu.phone,cu.email].filter(Boolean).join('  |  ');if(ce)extra.push(ce);
   extra.forEach(t=>split(t,8.6,'normal',250).forEach(u=>{T(u,L,ly+1,{size:8.6,color:COL.grey});ly+=11.5}));
   let ry=y-3;const RX=338;
-  const rows=inv?[['Invoice date',fmtDate(q.date)]]:[['Date',fmtDate(q.date)],['Valid until',fmtDate(validUntil(q))+'  ('+(+q.validDays||0)+' days)']];
+  const rows=po?[['PO date',fmtDate(q.date)],['Delivery by',fmtDate(q.deliveryDate)]]:inv?[['Invoice date',fmtDate(q.date)]]:[['Date',fmtDate(q.date)],['Valid until',fmtDate(validUntil(q))+'  ('+(+q.validDays||0)+' days)']];
   if(inv&&q.supplyDate&&q.supplyDate!=q.date)rows.push(['Date of supply',fmtDate(q.supplyDate)]);
   if(inv&&(!com||+q.dueDays))rows.push(['Due date',fmtDate(dueDate(q))]);
-  if(q.ref)rows.push([com?'Buyer order / PO no.':inv?'Your LPO / PO no.':'Your reference',q.ref]);
+  if(po&&q.jobNo)rows.push(['Our job ref.',q.jobNo]);
+  if(q.ref)rows.push([po?'Your quotation':com?'Buyer order / PO no.':inv?'Your LPO / PO no.':'Your reference',q.ref]);
   if(inv&&q.dn)rows.push(['Delivery note',q.dn]);
   if(inv&&q.quoteNo)rows.push(['Our quotation',q.quoteNo]);
   if(staff)rows.push(['Contact',staff.name]);
@@ -401,6 +407,7 @@ function compose(q){
   rows.forEach(([k,v],i)=>{if(i==0)LN(RX,ry,R,ry,.6,COL.navy);T(k,RX,ry+13,{size:8.4,color:COL.grey});
     const vv=split(v,9,'bold',R-RX-80);vv.forEach((t,j)=>T(t,R,ry+13+j*11,{size:9,st:'bold',align:'right'}));ry+=8+vv.length*11;LN(RX,ry,R,ry,.4)});
   y=Math.max(ly,ry)+16;
+  if(po&&q.deliverTo){const dl=split(q.deliverTo,8.8,'normal',W);label('Deliver to',L,y);y+=13;dl.forEach(t=>{T(t,L,y,{size:8.8});y+=11});y+=8}
   if(com){
     const pc=[['Consignee',sh.consignee],['Notify party',sh.notify]].filter(r=>r[1]&&String(r[1]).trim());
     if(pc.length){let my=y;pc.forEach(([k,v],i)=>{const x=i?L+W/2+8:L;let yy=y;label(k,x,yy);yy+=13;split(v,8.8,'normal',W/2-16).forEach(t=>{T(t,x,yy,{size:8.8});yy+=11});my=Math.max(my,yy)});y=my+8}
@@ -409,11 +416,11 @@ function compose(q){
   }
 
   if(q.subject){split('Subject: '+q.subject,10,'bold',W).forEach(t=>{T(t,L,y,{size:10,st:'bold',color:COL.navy});y+=13});y+=3}
-  const intro=q.intro!=null&&q.intro!==''?q.intro:(inv?'':s.intro);
+  const intro=q.intro!=null&&q.intro!==''?q.intro:(inv?'':po?s.poIntro:s.intro);
   if(intro){split(intro,9.4,'normal',W).forEach(t=>{T(t,L,y,{size:9.4});y+=12});y+=6}
 
   /* items table */
-  const hasImg=!com&&q.lines.some(l=>l.imgId&&imgNow(l.imgId)),hasDisc=q.lines.some(l=>+l.disc);
+  const hasImg=!com&&!po&&q.lines.some(l=>l.imgId&&imgNow(l.imgId)),hasDisc=q.lines.some(l=>+l.disc);
   const cols=[{k:'n',w:22,h:'#',a:'center'},{k:'item',h:'Description',a:'left'}];
   if(hasImg)cols.push({k:'img',w:60,h:'Image',a:'center'});
   if(com)cols.push({k:'hs',w:50,h:'HS code',a:'center'},{k:'org',w:50,h:'Origin',a:'center'});
@@ -427,7 +434,7 @@ function compose(q){
   ensure(60);thead();
   if(!q.lines.length){T('Add items to see them here.',L+W/2,y+20,{size:9,st:'italic',color:COL.light,align:'center'});y+=34;LN(L,y,R,y,.6,COL.navy)}
   q.lines.forEach((l,i)=>{
-    const iw=cols[1].w-10,d=split(l.desc||'Item',9,'bold',iw),subTxt=[l.code,l.details].filter(Boolean).join(' - '),sb=subTxt?split(subTxt,8,'normal',iw):[];
+    const iw=cols[1].w-10,d=split(l.desc||'Item',9,'bold',iw),subTxt=[l.code,l.details,!com&&l.noVat?'No VAT':''].filter(Boolean).join(' - '),sb=subTxt?split(subTxt,8,'normal',iw):[];
     const th=d.length*11+sb.length*10,ih=hasImg&&l.imgId&&imgNow(l.imgId)?46:0,h=Math.max(th,ih,11)+12;
     if(y+h>BOTTOM){newPage();thead()}
     if(i%2==1)RECT(L,y,W,h,COL.band);
@@ -449,11 +456,12 @@ function compose(q){
   y+=12;
 
   /* totals + words */
-  const trows=[[inv&&!com&&!c.disc?'Taxable amount':'Subtotal',M(c.sub)]];
-  if(c.disc)trows.push([q.discType=='amt'?'Discount':'Discount ('+(+q.disc)+'%)','- '+M(c.disc)],[com?'Net value':inv?'Taxable amount':'Net amount',M(c.net)]);
+  const nv=!com&&c.nonTax>0.004;
+  const trows=[[inv&&!com&&!c.disc&&!nv?'Taxable amount':'Subtotal',M(c.sub)]];
+  if(c.disc)trows.push([q.discType=='amt'?'Discount':'Discount ('+(+q.disc)+'%)','- '+M(c.disc)],[com?'Net value':inv&&!nv?'Taxable amount':'Net amount',M(c.net)]);
   if(com){if(+q.freight)trows.push(['Freight',M(q.freight)]);if(+q.insurance)trows.push(['Insurance',M(q.insurance)])}
-  else trows.push(['VAT '+(+q.vat||0)+'%',M(c.vat)]);
-  const arows=fx?(inv&&!com?[['Taxable amount in AED',money(toAED(q,c.net))],['VAT in AED',money(toAED(q,c.vat))],['Total in AED',money(toAED(q,c.total))]]:[['Approx. total in AED',money(toAED(q,c.total))]]):[];
+  else{if(nv)trows.push(['Taxable amount',M(c.taxable)],['Not subject to VAT',M(c.nonTax)]);trows.push(['VAT '+(+q.vat||0)+'%'+(nv?' on '+M(c.taxable):''),M(c.vat)])}
+  const arows=fx?(inv&&!com?[['Taxable amount in AED',money(toAED(q,c.taxable))],['VAT in AED',money(toAED(q,c.vat))],['Total in AED',money(toAED(q,c.total))]]:[['Approx. total in AED',money(toAED(q,c.total))]]):[];
   const wl=split(words(c.total,cur),9,'italic',236);
   const th=Math.max(trows.length*16+30+(fx?arows.length*12+22:0),wl.length*11.5+16);ensure(th+6);
   const TX=330;let ty=y;
@@ -466,7 +474,7 @@ function compose(q){
   if(com){const pk=[['Packages',sh.pkgs],['Gross weight',sh.gross?sh.gross+' kg':''],['Net weight',sh.net?sh.net+' kg':''],['Marks & numbers',sh.marks]].filter(r=>r[1]&&String(r[1]).trim()).map(([k,v])=>[k,split(v,8.8,'normal',W-90)]);
     if(pk.length){ensure(16+pk.reduce((a,r)=>a+r[1].length*11+3,0));label('Packing details',L,y);y+=13;pk.forEach(([k,ls])=>{T(k,L,y,{size:8.8,st:'bold',color:COL.navy});ls.forEach((t,j)=>T(t,L+90,y+j*11,{size:8.8}));y+=ls.length*11+3});y+=8}}
   /* terms */
-  const terms=(inv?[['Payment',q.terms.payment],['Due date',com&&!+q.dueDays?'':fmtDate(dueDate(q))+'  ('+(+q.dueDays||0)+' days)'],['Delivery',q.terms.delivery],['Warranty',q.terms.warranty]]:[['Delivery',q.terms.delivery],['Payment',q.terms.payment],['Validity',(+q.validDays||0)+' days from the date of this '+(q.docType=='Proforma Invoice'?'invoice':'quotation')+' (until '+fmtDate(validUntil(q))+')'],['Warranty',q.terms.warranty]]).filter(r=>r[1]);
+  const terms=(po?[['Payment',q.terms.payment],['Delivery',q.terms.delivery]]:inv?[['Payment',q.terms.payment],['Due date',com&&!+q.dueDays?'':fmtDate(dueDate(q))+'  ('+(+q.dueDays||0)+' days)'],['Delivery',q.terms.delivery],['Warranty',q.terms.warranty]]:[['Delivery',q.terms.delivery],['Payment',q.terms.payment],['Validity',(+q.validDays||0)+' days from the date of this '+(q.docType=='Proforma Invoice'?'invoice':'quotation')+' (until '+fmtDate(validUntil(q))+')'],['Warranty',q.terms.warranty]]).filter(r=>r[1]);
   const tl=terms.map(([k,v])=>[k,split(v,8.8,'normal',W-72)]),nl=q.notes?split(q.notes,8.8,'normal',W):[];
   const termsH=16+tl.reduce((a,r)=>a+r[1].length*11+3,0)+(nl.length?nl.length*11+6:0);
   if(tl.length||nl.length){ensure(termsH);label(inv?'Terms':'Terms and conditions',L,y);y+=13;
@@ -478,8 +486,8 @@ function compose(q){
 
   if(com&&s.ciDeclaration){const dl=split(s.ciDeclaration,8.6,'italic',W);ensure(16+dl.length*11);label('Declaration',L,y);y+=13;dl.forEach(t=>{T(t,L,y,{size:8.6,st:'italic'});y+=11});y+=8}
   /* closing + sign-off */
-  const clTxt=com?'':inv?s.invClosing:s.closing,cl=clTxt?split(clTxt,9,'normal',W):[];
-  const st=s.stampImg&&fit(s.stampImg,110,70),sg=s.signImg&&fit(s.signImg,120,44);
+  const clTxt=po?s.poClosing:com?'':inv?s.invClosing:s.closing,cl=clTxt?split(clTxt,9,'normal',W):[];
+  const st=okPO&&s.stampImg&&fit(s.stampImg,110,70),sg=okPO&&s.signImg&&fit(s.signImg,120,44);
   let signH=cl.length*12+14+(st||sg?Math.max(st?st[1]:0,sg?sg[1]:0)+12:12)+(staff?11+[staff.title,staff.phone,staff.email].filter(Boolean).length*11:0)+8;
   if(inv&&!com)signH=Math.max(signH,cl.length*12+104);
   ensure(signH);
@@ -489,6 +497,7 @@ function compose(q){
   T('For '+s.name,L,y,{size:9.4,st:'bold',color:COL.navy});y+=8;
   if(st||sg){const hh=Math.max(st?st[1]:0,sg?sg[1]:0);if(sg)IMG(s.signImg,L,y+(hh-sg[1]),sg[0],sg[1]);if(st)IMG(s.stampImg,L+(sg?sg[0]+14:0),y,st[0],st[1]);y+=hh+12}else y+=12;
   if(staff){T(staff.name,L,y,{size:9.2,st:'bold'});y+=11;[staff.title,staff.phone,staff.email].filter(Boolean).forEach(t=>{T(t,L,y,{size:8.6,color:COL.grey});y+=11})}
+  if(po){y+=2;T(okPO?'Approved by '+printName(q.approvedBy)+(q.approvedAt?' on '+fmtDate(q.approvedAt.slice(0,10)):''):'NOT APPROVED - not valid as a purchase order',L,y,{size:8.4,st:'bold',color:okPO?COL.grey:'#B42318'});y+=12}
   if(inv&&!com)y=Math.max(y,sy+80);
   y+=6;T('This is a computer-generated document and is valid without a signature.',L,y,{size:7.4,st:'italic',color:COL.light});
 
@@ -496,6 +505,7 @@ function compose(q){
   pages.forEach((p,i)=>{P=p;
     CUBES.forEach(([x1,y1,x2,y2,a])=>P.unshift({k:'l',x1,y1,x2,y2,w:.8,color:COL.cube,a}));
     P.push({k:'i',src:LOGO,id:'logo',x:427.5,y:40.1,w:101.9,h:97.2});
+    if(!okPO)P.push({k:'w',s:'NOT APPROVED',x:297.6,y:470});
     LN(65.1,773.4,529.4,773.4,.8,COL.mag);
     T(qNo(q),L,764,{size:7,color:COL.light});T('Page '+(i+1)+' of '+pages.length,R,764,{size:7,color:COL.light,align:'right'});
     T(s.name,297.6,790.4,{size:9,st:'bold',color:COL.navy,align:'center'});
@@ -514,6 +524,7 @@ function toPdf(pages){
     else if(o.k=='l'){J.setDrawColor(o.color);J.setLineWidth(o.w);if(o.a!=null)J.setGState(new J.GState({opacity:o.a,'stroke-opacity':o.a}));J.line(o.x1,o.y1,o.x2,o.y2);if(o.a!=null)J.setGState(full)}
     else if(o.k=='r'){J.setFillColor(o.fill);J.rect(o.x,o.y,o.w,o.h,'F')}
     else if(o.k=='i'){const fmt=/^data:image\/png/.test(o.src)?'PNG':'JPEG';try{J.addImage(o.src,fmt,o.x,o.y,o.w,o.h,o.id,'FAST')}catch(e){}}
+    else if(o.k=='w'){const a=35*Math.PI/180;J.setGState(new J.GState({opacity:.13}));J.setFont('helvetica','bold');J.setFontSize(64);J.setTextColor('#B42318');const w=J.getTextWidth(o.s);J.text(o.s,o.x-w/2*Math.cos(a),o.y+w/2*Math.sin(a),{angle:35});J.setGState(full)}
   })});
   return J;
 }
@@ -526,17 +537,18 @@ function drawPage(cv,ops,onload){
     else if(o.k=='l'){x.globalAlpha=o.a!=null?o.a:1;x.strokeStyle=o.color;x.lineWidth=o.w;x.beginPath();x.moveTo(o.x1,o.y1);x.lineTo(o.x2,o.y2);x.stroke();x.globalAlpha=1}
     else if(o.k=='r'){x.fillStyle=o.fill;x.fillRect(o.x,o.y,o.w,o.h)}
     else if(o.k=='i'){const e=imgEl(o,onload);if(e)x.drawImage(e,o.x,o.y,o.w,o.h)}
+    else if(o.k=='w'){x.save();x.globalAlpha=.13;x.fillStyle='#B42318';x.font='bold 64px Helvetica, Arial, sans-serif';x.textAlign='center';if('letterSpacing' in x)x.letterSpacing='0px';x.translate(o.x,o.y);x.rotate(-35*Math.PI/180);x.fillText(o.s,0,0);x.restore()}
   });
   if('letterSpacing' in x)x.letterSpacing='0px';
 }
 
 /* ---------- app shell ---------- */
-let VIEW=lsGet('cc-view','quote');if(!['dashboard','quotes','invoices','quote','products','customers','settings'].includes(VIEW))VIEW='quote';
+let VIEW=lsGet('cc-view','quote');if(!['dashboard','quotes','invoices','quote','pos','po','suppliers','products','customers','settings'].includes(VIEW))VIEW='quote';
 let Q=null,DIRTY=false,SHOW_COST=lsGet('cc-showcost',true);
 const ui={qFilter:'',qStatus:'open',iFilter:'',iStatus:'open',pFilter:'',pCat:'',cFilter:''};
 function go(v){VIEW=v;lsSet('cc-view',v);render();window.scrollTo(0,0)}
 function renderTabs(){
-  const t=[['dashboard','Dashboard'],['quote',Q&&Q.no?'Editing '+Q.no:(isInv(Q)?'New invoice':'New quote')],['quotes','Quotes'],['invoices','Invoices'],['products','Products'],['customers','Customers'],['settings','Settings']];
+  const t=[['dashboard','Dashboard'],['quote',Q&&Q.no?'Editing '+Q.no:(isInv(Q)?'New invoice':'New quote')],['quotes','Quotes'],['invoices','Invoices'],...(VIEW=='po'?[['po',P&&P.no?'Editing '+P.no:'New PO']]:[]),['pos','Purchase orders'+(IS_ADMIN&&Object.values(state.pos||{}).some(p=>p.status=='Pending approval')?' ('+Object.values(state.pos).filter(p=>p.status=='Pending approval').length+')':'')],['suppliers','Suppliers'],['products','Products'],['customers','Customers'],['settings','Settings']];
   $('#tabs').innerHTML=t.map(([k,l])=>`<button data-act="go" data-v="${k}" ${VIEW==k?'aria-current="page"':''}>${esc(l)}</button>`).join('');
 }
 function renderWho(){
@@ -545,12 +557,13 @@ function renderWho(){
 }
 function render(){
   renderTabs();
-  ({dashboard:vDash,quotes:vQuotes,invoices:vInvoices,quote:vQuote,products:vProducts,customers:vCustomers,settings:vSettings})[VIEW]();
+  ({dashboard:vDash,quotes:vQuotes,invoices:vInvoices,pos:vPOs,po:vPO,suppliers:vSuppliers,quote:vQuote,products:vProducts,customers:vCustomers,settings:vSettings})[VIEW]();
 }
 let QUIET=0;
 function onData(){
   if(Date.now()<QUIET)return; // an inline edit the page already shows
   if(VIEW=='quote'){renderTabs();refreshEditorLists();schedulePreview();return}
+  if(VIEW=='po'){renderTabs();if(P&&P.no&&!PDIRTY){const lv=state.pos[P.id];if(lv&&JSON.stringify(lv)!==JSON.stringify(P)){P=clean(lv);render();return}}schedulePOPreview();return}
   const ae=document.activeElement;if(ae&&ae.matches&&ae.matches('input,textarea,select')&&$('#app').contains(ae)&&!ae.closest('.modal'))return; // don't disturb typing
   render();
 }
@@ -587,7 +600,7 @@ function vDash(){
   const wonM=won.filter(q=>(q.wonAt||q.date).slice(0,7)==mon),decided=won.length+lost.length;
   const marg=won.reduce((a,q)=>a+toAED(q,calc(q).margin),0),wonNet=won.reduce((a,q)=>a+toAED(q,calc(q).net),0);
   const unpaid=invs.filter(q=>q.status=='Unpaid'),overdue=unpaid.filter(q=>dueDate(q)<t);
-  const attention=[...open,...unpaid].map(q=>({q,f:flags(q)})).filter(x=>x.f.length).sort((a,b)=>keyDate(a.q).localeCompare(keyDate(b.q))).slice(0,8);
+  const attention=[...open,...unpaid,...Object.values(state.pos||{}).filter(p=>p.status!='Pending approval'||IS_ADMIN)].map(q=>({q,f:flags(q)})).filter(x=>x.f.length).sort((a,b)=>keyDate(a.q).localeCompare(keyDate(b.q))).slice(0,8);
   const months=[];for(let i=5;i>=0;i--){const d=new Date();d.setDate(1);d.setMonth(d.getMonth()-i);months.push(localISO(d).slice(0,7))}
   const mq=months.map(m=>({m,q:sum(qs.filter(q=>q.date.slice(0,7)==m)),w:sum(won.filter(q=>(q.wonAt||q.date).slice(0,7)==m))}));
   const mx=Math.max(1,...mq.map(x=>Math.max(x.q,x.w)));
@@ -611,7 +624,7 @@ function vDash(){
       <div class="bars-x">${mq.map(x=>`<span>${new Date(x.m+'-15').toLocaleDateString('en-GB',{month:'short'})}</span>`).join('')}</div>
       <p class="small muted" style="margin:10px 0 0">Peak month: AED ${money(mx)}</p>
     </div>
-    <div class="panel"><h2>Needs attention</h2>${attention.length?`<div class="list">${attention.map(({q,f})=>`<div class="li"><div><button data-act="openq" data-id="${q.id}">${esc(qNo(q))}</button><div class="small muted">${esc(q.cust.name)} · ${esc(fmtAmt(q,calc(q).total))}</div></div><div class="r">${f.map(([k,t])=>`<div class="flag ${k}">${esc(t)}</div>`).join('')}</div></div>`).join('')}</div>`:'<p class="muted" style="margin:0">Nothing is expiring, overdue for follow-up or overdue for payment.</p>'}
+    <div class="panel"><h2>Needs attention</h2>${attention.length?`<div class="list">${attention.map(({q,f})=>`<div class="li"><div><button data-act="${isPO(q)?'openpo':'openq'}" data-id="${q.id}">${esc(qNo(q))}</button><div class="small muted">${isPO(q)?'PO to ':''}${esc(q.cust.name)} · ${esc(fmtAmt(q,calc(q).total))}</div></div><div class="r">${f.map(([k,t])=>`<div class="flag ${k}">${esc(t)}</div>`).join('')}</div></div>`).join('')}</div>`:'<p class="muted" style="margin:0">Nothing is expiring, overdue for follow-up or overdue for payment.</p>'}
     ${lowStock?`<p class="flag warn" style="margin:12px 0 0">${lowStock} product${lowStock==1?' is':'s are'} at or below minimum stock. <button class="btn sm" data-act="go" data-v="products">View products</button></p>`:''}</div>
   </div>
   <div class="panel" style="margin-top:16px"><h2>Top customers by won value <span class="fx">in AED</span></h2>${top.length?`<div class="list">${top.map(([n,v])=>`<div class="li"><span>${esc(n)}</span><b class="num">AED ${money(v)}</b></div>`).join('')}</div>`:'<p class="muted" style="margin:0">Mark quotes as Won to see your best customers.</p>'}</div>`}`;
@@ -705,8 +718,8 @@ function vQuote(){
   const curList=currencies().slice();if(!curList.some(c=>c.code==cur.code))curList.push(Object.assign({rate:Q.rate},cur));
   const invMade=!inv&&Q.no?Object.values(state.quotes).filter(x=>isInv(x)&&x.quoteId==Q.id&&x.status!='Cancelled'):[];
   const canInvoice=Q.no&&!inv&&!['Revised','Lost'].includes(Q.status);
-  $('#app').innerHTML=`<div class="head"><div><h1>${Q.no?esc(qNo(Q)):'New '+esc(Q.docType.toLowerCase())}</h1><div class="small muted">${Q.no?`<span class="chip st-${esc(Q.status)}">${esc(Q.status)}</span> `:''}${Q.updatedAt?'Last saved '+new Date(Q.updatedAt).toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'})+(Q.updatedBy?' by '+esc(personName(Q.updatedBy)):''):'Not saved yet'}<span id="dirty">${DIRTY?' · Unsaved changes':''}</span>${invMade.length?' · Invoiced as '+invMade.map(x=>`<button class="linkbtn" data-act="openq" data-id="${x.id}">${esc(qNo(x))}</button>`).join(', '):''}${inv&&Q.quoteNo?' · From quotation '+esc(Q.quoteNo):''}</div></div>
-  <div class="actions">${!Q.no&&!Q.lines.length&&!inv?'<button class="btn" data-act="example">Try an example</button>':''}${Q.no&&!inv&&Q.status!='Revised'?'<button class="btn" data-act="revise" title="Keep this version and start revision '+(Q.rev+1)+'">Revise</button>':''}${canInvoice?`<button class="btn" data-act="mkinv" data-id="${Q.id}">Create invoice</button>`:''}<button class="btn" data-act="${inv?'newinv':'newq'}">New</button><button class="btn pri" data-act="saveq" ${ro?'disabled':''}>Save</button></div></div>
+  $('#app').innerHTML=`<div class="head"><div><h1>${Q.no?esc(qNo(Q)):'New '+esc(Q.docType.toLowerCase())}</h1><div class="small muted">${Q.no?`<span class="chip st-${esc(Q.status)}">${esc(Q.status)}</span> `:''}${Q.updatedAt?'Last saved '+new Date(Q.updatedAt).toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'})+(Q.updatedBy?' by '+esc(personName(Q.updatedBy)):''):'Not saved yet'}<span id="dirty">${DIRTY?' · Unsaved changes':''}</span>${invMade.length?' · Invoiced as '+invMade.map(x=>`<button class="linkbtn" data-act="openq" data-id="${x.id}">${esc(qNo(x))}</button>`).join(', '):''}${inv&&Q.quoteNo?' · From quotation '+esc(Q.quoteNo):''}${Q.no&&posFor(Q.id).length?' · Ordered on '+posFor(Q.id).map(p=>`<button class="linkbtn" data-act="openpo" data-id="${p.id}">${esc(p.no)}</button>`).join(', '):''}</div></div>
+  <div class="actions">${!Q.no&&!Q.lines.length&&!inv?'<button class="btn" data-act="example">Try an example</button>':''}${Q.no&&!inv&&Q.status!='Revised'?'<button class="btn" data-act="revise" title="Keep this version and start revision '+(Q.rev+1)+'">Revise</button>':''}${canInvoice?`<button class="btn" data-act="mkinv" data-id="${Q.id}">Create invoice</button>`:''}${Q.no&&!['Revised','Lost','Cancelled'].includes(Q.status)&&CAN_WRITE?`<button class="btn" data-act="orderfrom" data-id="${Q.id}">Order from suppliers</button>`:''}<button class="btn" data-act="${inv?'newinv':'newq'}">New</button><button class="btn pri" data-act="saveq" ${ro?'disabled':''}>Save</button></div></div>
   ${banner()}${booksLocked(Q)?'<div class="banner info">🔒 '+esc(LOCK_MSG)+'</div>':''}${Q.status=='Revised'?'<div class="banner info">This version was replaced by a newer revision. It is kept for your records and cannot be edited.</div>':''}${inv&&!isCom(Q)&&!s.trn?'<div class="banner warn">Add your company TRN in Settings to print this as a <b>Tax Invoice</b>. Until then it prints as INVOICE.</div>':''}${isCom(Q)?'<div class="banner info">Commercial invoice for export: no VAT is charged or printed. Fill in the shipping details below.</div>':''}${inv&&Q.status=='Cancelled'?'<div class="banner info">This invoice is cancelled. Change its status on the Invoices page to edit it.</div>':''}
   <div class="editor"><div class="stack">
     <section class="panel"><h2>Customer</h2><div class="grid">
@@ -741,7 +754,7 @@ function vQuote(){
     <section class="panel"><h2>Items <span class="small muted" id="itemCount"></span></h2>
       <div class="picker"><input id="pick" placeholder="Search products by code or name, then press Enter" autocomplete="off" aria-label="Search products"><ul id="pickList" hidden></ul></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px"><button class="btn sm" data-act="addline">Add a line not in stock</button><button class="btn sm" data-act="togglecost">${SHOW_COST?'Hide':'Show'} costs</button>${cur.code!='AED'?`<span class="small muted" style="align-self:center">Prices in ${esc(cur.code)}. Stock prices are converted at 1 ${esc(cur.code)} = ${+Q.rate||0} AED.</span>`:''}</div>
-      <div class="tbl" id="itemsBox"></div>
+      <div class="tbl" id="itemsBox"></div><datalist id="supL">${supList().map(x=>`<option value="${esc(x.name)}">`).join('')}</datalist>
       <div style="margin-top:14px" id="totalsBox"></div>
     </section>
     <section class="panel internal" id="marginBox" ${SHOW_COST?'':'hidden'}></section>
@@ -780,7 +793,7 @@ function addUnit(i){
 function renderItems(){
   const box=$('#itemsBox');if(!box)return;const s=SET();
   $('#itemCount').textContent=Q.lines.length?Q.lines.length+' line'+(Q.lines.length==1?'':'s'):'';
-  box.innerHTML=`<table class="items"><thead><tr><th>Item</th><th>Image</th><th>Qty</th><th>Unit</th><th class="r">Unit price</th><th class="r">Disc %</th>${SHOW_COST?'<th class="r">Cost</th>':''}<th class="r">Amount</th><th></th></tr></thead><tbody>
+  box.innerHTML=`<table class="items"><thead><tr><th>Item</th><th>Image</th><th>Qty</th><th>Unit</th><th class="r">Unit price</th><th class="r">Disc %</th>${SHOW_COST?'<th class="r">Cost</th>':''}<th class="r">Amount</th>${isCom(Q)?'':'<th class="c" title="Untick to charge no VAT on a line">VAT</th>'}<th></th></tr></thead><tbody>
   ${Q.lines.map((l,i)=>{const p=l.pid&&state.products[l.pid],im=imgNow(l.imgId),low=p&&(+l.qty>+p.stock);
     return `<tr><td class="desc"><input data-l="${i}.desc" value="${esc(l.desc)}" placeholder="Description" aria-label="Description"><input data-l="${i}.details" value="${esc(l.details)}" placeholder="Specs or details (optional)" aria-label="Details">${isCom(Q)?`<div style="display:flex;gap:5px;margin-top:5px"><input data-l="${i}.hs" value="${esc(l.hs||'')}" placeholder="HS code" aria-label="HS code" style="font-size:13px"><input data-l="${i}.origin" value="${esc(l.origin||'')}" placeholder="Origin" aria-label="Country of origin" style="font-size:13px"></div>`:''}<div class="small muted">${esc(l.code||'Custom line')}${low?` <span class="flag warn">· only ${+p.stock} in stock</span>`:''}${SHOW_COST&&l.sup?` · from ${esc(l.sup)}`:''}</div></td>
     <td>${im?`<img class="thumb" src="${im.data}" alt=""><button class="btn sm" style="margin-top:4px;padding:2px 6px" data-act="rmimg" data-i="${i}">Remove</button>`:`<label class="ph">Add<br>photo<input type="file" accept="image/*" hidden data-img="${i}"></label>`}</td>
@@ -788,9 +801,10 @@ function renderItems(){
     <td><select data-l="${i}.uom" aria-label="Unit">${unitOptions(l.uom)}</select></td>
     <td><input type="number" min="0" step="any" data-l="${i}.price" value="${l.price}" style="width:84px" class="r" aria-label="Unit price"></td>
     <td><input type="number" min="0" max="100" step="any" data-l="${i}.disc" value="${l.disc||0}" style="width:54px" class="r" aria-label="Line discount"></td>
-    ${SHOW_COST?`<td><input type="number" min="0" step="any" data-l="${i}.cost" value="${l.cost||0}" style="width:80px" class="r" aria-label="Cost"><input data-l="${i}.sup" value="${esc(l.sup||'')}" placeholder="Supplier" style="width:80px;margin-top:4px;font-size:12px" aria-label="Supplier"></td>`:''}
+    ${SHOW_COST?`<td><input type="number" min="0" step="any" data-l="${i}.cost" value="${l.cost||0}" style="width:80px" class="r" aria-label="Cost"><input data-l="${i}.sup" value="${esc(l.sup||'')}" list="supL" placeholder="Supplier" style="width:80px;margin-top:4px;font-size:12px" aria-label="Supplier"></td>`:''}
     <td class="r num" data-amt="${i}"><b>${money(lineAmt(l,decOf(Q)),decOf(Q))}</b></td>
-    <td style="white-space:nowrap"><button class="x" data-act="mvline" data-i="${i}" data-d="-1" aria-label="Move up" ${i?'':'disabled'}>↑</button><button class="x" data-act="rmline" data-i="${i}" aria-label="Remove line">×</button></td></tr>`}).join('')||`<tr><td colspan="${SHOW_COST?9:8}"><div class="empty" style="padding:16px"><h3>No items yet</h3>Search your products above, or add a line that is not in stock.</div></td></tr>`}
+    ${isCom(Q)?'':`<td class="c"><input type="checkbox" data-lv="${i}" ${l.noVat?'':'checked'} style="width:auto;margin-top:8px" aria-label="Charge VAT on line ${i+1}" title="Untick to charge no VAT on this line"></td>`}
+    <td style="white-space:nowrap"><button class="x" data-act="mvline" data-i="${i}" data-d="-1" aria-label="Move up" ${i?'':'disabled'}>↑</button><button class="x" data-act="rmline" data-i="${i}" aria-label="Remove line">×</button></td></tr>`}).join('')||`<tr><td colspan="${(SHOW_COST?9:8)+(isCom(Q)?0:1)}"><div class="empty" style="padding:16px"><h3>No items yet</h3>Search your products above, or add a line that is not in stock.</div></td></tr>`}
   </tbody></table>`;
   renderTotals();
 }
@@ -799,12 +813,13 @@ function renderTotals(){
   if(!$('#tSub')){
     tb.innerHTML=`<div class="totals"><div><span>Subtotal</span><span id="tSub"></span></div>
     <div><span>Discount <span class="seg" style="margin-left:6px"><button data-act="disctype" data-v="pct">%</button><button data-act="disctype" data-v="amt">${esc(cur.code)}</button></span></span><input type="number" min="0" step="any" data-q="disc" value="${Q.disc||0}" style="width:96px" class="r" aria-label="Discount"></div>
-    <div class="muted" id="tNetRow"><span>${isInv(Q)?'Taxable amount':'Net'}</span><span id="tNet"></span></div>
+    <div class="muted" id="tNetRow"><span>Net amount</span><span id="tNet"></span></div>
+    <div class="muted" id="tNvRow" hidden><span>Not subject to VAT</span><span id="tNv"></span></div>
     ${isCom(Q)?`<div><span>Freight</span><input type="number" min="0" step="any" data-q="freight" value="${Q.freight||0}" style="width:96px" class="r" aria-label="Freight"></div><div><span>Insurance</span><input type="number" min="0" step="any" data-q="insurance" value="${Q.insurance||0}" style="width:96px" class="r" aria-label="Insurance"></div><div class="small muted"><span>No VAT on commercial invoices</span><span id="tVat"></span></div>`:`<div><span>VAT <input type="number" min="0" max="100" step="any" data-q="vat" value="${Q.vat}" style="width:58px;padding:3px 6px" class="r" aria-label="VAT percent">%</span><span id="tVat"></span></div>`}
     <div class="grand"><span>Total ${esc(cur.code)}</span><span id="tTot"></span></div><div class="small muted" style="justify-content:flex-end;text-align:right" id="tAed"></div><div class="small muted" style="justify-content:flex-end;text-align:right" id="tWords"></div></div>`;
     if(!CAN_WRITE||Q.status=='Revised'||(isInv(Q)&&Q.status=='Cancelled')||booksLocked(Q))tb.querySelectorAll('input,button').forEach(e=>e.disabled=true);
   }
-  $('#tSub').textContent=M(c.sub);$('#tNet').textContent=M(c.net);$('#tNetRow').hidden=!c.disc;$('#tVat').textContent=isCom(Q)?'':M(c.vat);$('#tTot').textContent=M(c.total);$('#tWords').textContent=words(c.total,cur);
+  $('#tSub').textContent=M(c.sub);$('#tNet').textContent=M(c.net);$('#tNetRow').hidden=!c.disc;$('#tVat').textContent=isCom(Q)?'':M(c.vat);{const nvr=$('#tNvRow'),has=!isCom(Q)&&c.nonTax>0.004;if(nvr){nvr.hidden=!has;$('#tNv').textContent=M(c.nonTax)}const vl=$('#tVat').previousElementSibling;if(vl&&!isCom(Q)){const tn=vl.lastChild;if(tn&&tn.nodeType==3)tn.textContent=has?'% on '+M(c.taxable):'%'}}$('#tTot').textContent=M(c.total);$('#tWords').textContent=words(c.total,cur);
   const ta=$('#tAed');ta.hidden=!fx;if(fx)ta.textContent=(+Q.rate>0)?'= AED '+money(toAED(Q,c.total))+(isCom(Q)?'':' (VAT AED '+money(toAED(Q,c.vat))+')')+' at 1 '+cur.code+' = '+(+Q.rate)+' AED':'Enter the exchange rate to see the AED amount';
   tb.querySelectorAll('[data-act="disctype"]').forEach(b=>b.setAttribute('aria-pressed',String((Q.discType=='amt')==(b.dataset.v=='amt'))));
   const mb=$('#marginBox');if(mb){const low=Q.lines.length&&c.pct<+s.marginFloor;
@@ -821,7 +836,7 @@ function showPick(){const el=$('#pick'),ul=$('#pickList');if(!el)return;const r=
 function addProductLine(p){
   const ex=Q.lines.find(l=>l.pid==p.id);
   if(ex){ex.qty=(+ex.qty||0)+1;toast('Quantity increased for '+p.code)}
-  else{const r=rateOf(Q)||1,d=decOf(Q);Q.lines.push({lid:uid(),pid:p.id,code:p.code,desc:p.desc,details:p.details||'',hs:p.hs||'',origin:p.origin||'',uom:p.uom||'Nos',qty:1,price:rd((+p.price||0)/r,d),disc:0,cost:rd((+p.cost||0)/r,d),sup:p.sup||'',imgId:p.imgId||''})}
+  else{const r=rateOf(Q)||1,d=decOf(Q);Q.lines.push({lid:uid(),pid:p.id,code:p.code,desc:p.desc,details:p.details||'',hs:p.hs||'',origin:p.origin||'',noVat:!!p.noVat,uom:p.uom||'Nos',qty:1,price:rd((+p.price||0)/r,d),disc:0,cost:rd((+p.cost||0)/r,d),sup:p.sup||'',imgId:p.imgId||''})}
   if(p.imgId)loadImg(p.imgId).then(()=>{renderItems();schedulePreview()});
   const el=$('#pick');el.value='';$('#pickList').hidden=true;pickIdx=0;markDirty();renderItems();schedulePreview();el.focus();
 }
@@ -835,16 +850,16 @@ function pickCustomer(name){
 /* preview */
 let pvTimer=null;
 function schedulePreview(now){clearTimeout(pvTimer);pvTimer=setTimeout(drawPreview,now?0:250);updateWa()}
-async function drawPreview(){
-  const box=$('#pages');if(!box||!Q)return;
+async function drawPreview(doc){
+  doc=doc||(VIEW=='po'?P:Q);const box=$('#pages');if(!box||!doc)return;
   if(!window.jspdf){box.innerHTML='<div class="empty"><h3>The PDF tools did not load</h3>Check your internet connection and reload the page.</div>';return}
-  const s=SET();const ids=[s.stampImg,s.signImg,...Q.lines.map(l=>l.imgId)].filter(Boolean);
+  const s=SET();const ids=[s.stampImg,s.signImg,...doc.lines.map(l=>l.imgId)].filter(Boolean);
   const pending=ids.filter(id=>!imgNow(id));if(pending.length){await Promise.all(pending.map(loadImg))}
-  const pages=compose(Q);
+  const pages=compose(doc);
   const w=Math.min(1240,Math.round((box.clientWidth||480)*Math.min(2.5,window.devicePixelRatio||1)*1.15));
   while(box.children.length>pages.length)box.lastChild.remove();
   pages.forEach((ops,i)=>{let cv=box.children[i];if(!cv||cv.tagName!='CANVAS'){if(cv)cv.remove();cv=document.createElement('canvas');cv.setAttribute('role','img');box.appendChild(cv)}
-    cv.setAttribute('aria-label','Page '+(i+1)+' of '+pages.length);cv.width=w;cv.height=Math.round(w*PH/PW);drawPage(cv,ops,()=>schedulePreview())});
+    cv.setAttribute('aria-label','Page '+(i+1)+' of '+pages.length);cv.width=w;cv.height=Math.round(w*PH/PW);drawPage(cv,ops,()=>VIEW=='po'?schedulePOPreview():schedulePreview())});
 }
 function waText(){const c=calc(Q),s=SET(),st=state.staff[Q.staffId],amt=curOf(Q).code+' '+money(c.total,decOf(Q));
   const what=isCom(Q)?'commercial invoice':isInv(Q)?(s.trn?'tax invoice':'invoice'):Q.docType.toLowerCase();
@@ -880,6 +895,7 @@ async function saveQuote(){
       for(const l of Q.lines){const p=l.pid&&state.products[l.pid];if(p)await store.put('products',p.id,Object.assign(clean(p),{stock:Math.max(0,(+p.stock||0)-(+l.qty||0))}))}
       Q.stockApplied=true;
     }
+    const live=state.quotes[Q.id];if(live){['status','paidAt','booksPaid','booksBalance','booksJobClosed','stockApplied','wonAt','lostReason'].forEach(k=>{if(live[k]!==undefined)Q[k]=clean(live[k]);else delete Q[k]});Q.log=clean(live.log||Q.log||[])}
     stamp(Q,prev?'Edited':'Created');
     await store.put('quotes',Q.id,Q);ok=true;DIRTY=false;
     if(Q.staffId)lsSet('cc-staff',Q.staffId);
@@ -957,13 +973,13 @@ function editProduct(id){
   const m=modal(`<h2>${id?'Edit '+esc(p.code):'Add a product'}</h2><div class="grid">
     <label class="f">Code<input name="code" required value="${esc(p.code)}"></label><label class="f">Category<input name="cat" list="catL" value="${esc(p.cat)}"></label><datalist id="catL">${cats.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>
     <label class="f span2">Description<input name="desc" required value="${esc(p.desc)}"></label><label class="f span2">Details (prints under the description)<input name="details" value="${esc(p.details)}"></label>
-    <label class="f">Unit<input name="uom" list="uomL" value="${esc(p.uom||'Nos')}"></label><datalist id="uomL">${units().map(u=>`<option value="${esc(u)}">`).join('')}</datalist><label class="f">Supplier<input name="sup" value="${esc(p.sup)}"></label><label class="f">HS code<input name="hs" value="${esc(p.hs||'')}" placeholder="e.g. 8467.21"></label><label class="f">Country of origin<input name="origin" value="${esc(p.origin||'')}" placeholder="e.g. China"></label>
+    <label class="f">Unit<input name="uom" list="uomL" value="${esc(p.uom||'Nos')}"></label><datalist id="uomL">${units().map(u=>`<option value="${esc(u)}">`).join('')}</datalist><label class="f">Supplier<input name="sup" value="${esc(p.sup)}"></label><label class="f">HS code<input name="hs" value="${esc(p.hs||'')}" placeholder="e.g. 8467.21"></label><label class="f">Country of origin<input name="origin" value="${esc(p.origin||'')}" placeholder="e.g. China"></label><label class="f span2" style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="noVat" ${p.noVat?'checked':''} style="width:auto"> No VAT on this item (lines added from it start with VAT unticked)</label>
     <label class="f">Selling price AED<input name="price" type="number" step="0.01" min="0" value="${p.price}"></label><label class="f">Cost AED<input name="cost" type="number" step="0.01" min="0" value="${p.cost}"></label>
     <label class="f">Stock<input name="stock" type="number" step="any" value="${p.stock}"></label><label class="f">Minimum stock<input name="min" type="number" step="any" min="0" value="${p.min||0}"></label>
     <label class="f span2">Photo<input type="file" accept="image/*" id="pPhoto"></label></div><div id="pPrev"></div>`,{okLabel:id?'Save product':'Add product',onOk:async fd=>{
       const code=fd.code.trim();if(Object.values(state.products).some(x=>x.id!=p.id&&x.code.toLowerCase()==code.toLowerCase())){toast('Another product already uses code '+code+'.','bad');return false}
       const uom=(fd.uom||'').trim()||'Nos';if(IS_ADMIN&&!units().some(x=>x.toLowerCase()==uom.toLowerCase()))await safe(()=>saveSettings({units:[...units(),uom]}));
-      Object.assign(p,{code,hs:(fd.hs||'').trim(),origin:(fd.origin||'').trim(),desc:fd.desc.trim(),details:fd.details.trim(),cat:fd.cat.trim(),uom,sup:fd.sup.trim(),price:numv(fd.price),cost:numv(fd.cost),stock:numv(fd.stock),min:numv(fd.min)});
+      Object.assign(p,{code,noVat:!!fd.noVat,hs:(fd.hs||'').trim(),origin:(fd.origin||'').trim(),desc:fd.desc.trim(),details:fd.details.trim(),cat:fd.cat.trim(),uom,sup:fd.sup.trim(),price:numv(fd.price),cost:numv(fd.cost),stock:numv(fd.stock),min:numv(fd.min)});
       const file=m.querySelector('#pPhoto').files[0];
       await safe(async()=>{if(file)p.imgId=await uploadImage(file);await store.put('products',p.id,p)},id?'Product saved.':'Product added.');
     }});
@@ -1038,6 +1054,7 @@ function vSettings(){
   <section class="panel"><h2>Invoices</h2><div class="grid">
     ${f('Invoice number prefix','invPrefix','maxlength="8"')}${f('Payment due (days)','dueDays','type="number" min="0"')}${f('Payment terms on invoices','invPayment','','span2')}${t('Closing line on invoices','invClosing')}${f('Commercial invoice prefix','ciPrefix','maxlength="8"')}${f('Exporter / customs code','customsCode','placeholder="Printed on commercial invoices"')}${t('Declaration on commercial invoices','ciDeclaration',3)}
   </div><p class="small muted" style="margin:10px 0 0">Invoices are numbered ${esc((s.invPrefix||'INV')+'-'+new Date().getFullYear()+'-')}0001 and up, separately from quotes. Commercial invoices for export are numbered ${esc((s.ciPrefix||'CI')+'-'+new Date().getFullYear()+'-')}0001 and up, without VAT. ${s.trn?'They print as <b>TAX INVOICE</b> with your TRN.':'<b class="flag warn">Add your company TRN above</b> to print them as TAX INVOICE.'}</p></section>
+  <section class="panel"><h2>Purchase orders</h2><div class="grid">${f('PO number prefix','poPrefix','maxlength="8"')}${f('Default payment terms','poPayment','','span2')}${t('Default delivery instructions','poDelivery')}${t('Our delivery address (warehouse)','poDeliverTo',3)}${t('Opening line on POs','poIntro')}${t('Closing line on POs','poClosing')}</div><p class="small muted" style="margin:10px 0 0">POs are numbered ${esc((s.poPrefix||'PO')+'-'+new Date().getFullYear()+'-')}0001 and up. Sales staff can prepare and send POs, but every PO must be approved by an admin before it can be downloaded or sent. Leave the delivery address blank to use the company address.</p></section>
   <section class="panel"><h2>Units</h2><p class="small muted" style="margin:-4px 0 12px">These appear in the Unit dropdown on every line and product.</p>
     <div class="chips">${units().map(u=>`<span class="uchip">${esc(u)}${IS_ADMIN?`<button class="x" data-act="rmunit" data-u="${esc(u)}" aria-label="Remove ${esc(u)}">×</button>`:''}</span>`).join('')}</div>
     ${IS_ADMIN?`<div class="toolbar" style="margin:14px 0 0"><label class="f">New unit<input id="newUnit" maxlength="20" placeholder="e.g. Sq.ft, Trip, Carton"></label><button class="btn pri" data-act="addunit2">Add unit</button><button class="btn" data-act="resetunits">Restore the standard list</button></div>`:''}</section>
@@ -1063,7 +1080,7 @@ function editStaff(id){
 async function backup(){
   const s=SET(),imgIds=new Set([s.stampImg,s.signImg,...Object.values(state.products).map(p=>p.imgId),...Object.values(state.quotes).flatMap(q=>q.lines.map(l=>l.imgId))].filter(Boolean));
   const images={};for(const id of imgIds){const d=await loadImg(id);if(d)images[id]=d}
-  const data={app:'citycube-quote-desk',version:1,exportedAt:new Date().toISOString(),settings:state.settings,products:state.products,customers:state.customers,quotes:state.quotes,staff:state.staff,images};
+  const data={app:'citycube-quote-desk',version:1,exportedAt:new Date().toISOString(),settings:state.settings,products:state.products,customers:Object.assign({},state.customers,state.suppliers),quotes:Object.assign({},state.quotes,state.pos),staff:state.staff,images};
   saveFile('citycube-quote-desk-backup-'+today()+'.json',new Blob([JSON.stringify(data)],{type:'application/json'}));
 }
 async function restore(file){
@@ -1086,7 +1103,7 @@ const ACT={
   dupq:t=>duplicate(t.dataset.id),
   delq:t=>{const q=state.quotes[t.dataset.id],inv=isInv(q);if(booksLocked(q)){toast(LOCK_MSG,'bad');return}confirmBox('Delete '+qNo(q)+'?',(inv?'Tax invoices are normally cancelled rather than deleted, so your invoice numbers stay in sequence. ':'')+'This removes it for everyone. '+(q.stockApplied?'Its items will be returned to stock. ':'')+'This cannot be undone.',inv?'Delete invoice':'Delete quote',async()=>{await safe(async()=>{if(q.stockApplied)await applyStatus(clean(q),inv?'Cancelled':'Lost');await store.del('quotes',q.id)},'Deleted.');if(Q&&Q.id==q.id){Q=null;DIRTY=false}})},
   qstatus:t=>{ui.qStatus=t.dataset.v;render()}, exportq:()=>{const rows=[['Number','Revision','Document','Date','Valid until','Customer','Customer TRN','Subject','Reference','Prepared by','Status','Currency','Rate to AED','Subtotal','Discount','VAT','Total','Total AED','Cost','Margin','Margin %','Lost reason']];Object.values(state.quotes).filter(q=>!isInv(q)).sort((a,b)=>(a.no||'').localeCompare(b.no||'')).forEach(q=>{const c=calc(q);rows.push([q.no,q.rev,q.docType,q.date,validUntil(q),q.cust.name,q.cust.trn,q.subject,q.ref,(state.staff[q.staffId]||{}).name||'',q.status,curOf(q).code,rateOf(q),c.sub,c.disc,c.vat,c.total,rd(toAED(q,c.total)),c.cost,c.margin,c.pct.toFixed(1),q.lostReason||''])});saveFile('citycube-quotes-'+today()+'.csv',toCSV(rows))},
-  exporti:()=>{const rows=[['Invoice number','Document','Invoice date','Date of supply','Due date','Customer','Customer TRN','LPO / PO no.','Delivery note','Quotation','Status','Paid on','Currency','Rate to AED','Taxable amount','VAT %','VAT','Total','Taxable amount AED','VAT AED','Total AED']];Object.values(state.quotes).filter(isInv).sort((a,b)=>(a.no||'').localeCompare(b.no||'')).forEach(q=>{const c=calc(q);rows.push([q.no,q.docType,q.date,q.supplyDate||q.date,dueDate(q),q.cust.name,q.cust.trn,q.ref,q.dn||'',q.quoteNo||'',q.status,q.paidAt||'',curOf(q).code,rateOf(q),c.net,q.vat,c.vat,c.total,rd(toAED(q,c.net)),rd(toAED(q,c.vat)),rd(toAED(q,c.total))])});saveFile('citycube-invoices-'+today()+'.csv',toCSV(rows))},
+  exporti:()=>{const rows=[['Invoice number','Document','Invoice date','Date of supply','Due date','Customer','Customer TRN','LPO / PO no.','Delivery note','Quotation','Status','Paid on','Currency','Rate to AED','Taxable amount','Not subject to VAT','VAT %','VAT','Total','Taxable amount AED','VAT AED','Total AED']];Object.values(state.quotes).filter(isInv).sort((a,b)=>(a.no||'').localeCompare(b.no||'')).forEach(q=>{const c=calc(q);rows.push([q.no,q.docType,q.date,q.supplyDate||q.date,dueDate(q),q.cust.name,q.cust.trn,q.ref,q.dn||'',q.quoteNo||'',q.status,q.paidAt||'',curOf(q).code,rateOf(q),c.taxable,c.nonTax,q.vat,c.vat,c.total,rd(toAED(q,c.taxable)),rd(toAED(q,c.vat)),rd(toAED(q,c.total))])});saveFile('citycube-invoices-'+today()+'.csv',toCSV(rows))},
   addline:t=>{Q.lines.push({lid:uid(),pid:'',code:'',desc:t.dataset.desc||'',details:'',uom:'Nos',qty:1,price:0,disc:0,cost:0,sup:'',imgId:''});const pk=$('#pick');if(pk){pk.value='';$('#pickList').hidden=true}markDirty();renderItems();schedulePreview();const ins=$$('[data-l$=".desc"]');ins.length&&ins.at(-1).focus()},
   rmline:t=>{Q.lines.splice(+t.dataset.i,1);markDirty();renderItems();schedulePreview()},
   mvline:t=>{const i=+t.dataset.i,j=i+(+t.dataset.d);if(j<0||j>=Q.lines.length)return;[Q.lines[i],Q.lines[j]]=[Q.lines[j],Q.lines[i]];markDirty();renderItems();schedulePreview()},
@@ -1108,17 +1125,372 @@ const ACT={
   resetunits:()=>confirmBox('Restore the standard unit list?','Units you added yourself are removed from the list. Saved quotes keep the units printed on them.','Restore',()=>safe(()=>saveSettings({units:DEFAULT_UNITS.slice()}),'Standard units restored.'),false),
   addcur:()=>modal(`<h2>Add a currency</h2><div class="grid"><label class="f">Code<input name="code" required maxlength="3" placeholder="EUR" style="text-transform:uppercase"></label><label class="f">1 unit = AED<input name="rate" type="number" step="any" min="0" required placeholder="e.g. 4.25"></label><label class="f">Name in words<input name="name" required placeholder="Euros"></label><label class="f">Small unit<input name="minor" placeholder="Cents"></label><label class="f">Decimals<select name="dec"><option>2</option><option>3</option><option>0</option></select></label></div>`,{okLabel:'Add currency',onOk:async fd=>{const code=fd.code.trim().toUpperCase();if(!/^[A-Z]{3}$/.test(code)){toast('Use the 3-letter currency code, for example EUR.','bad');return false}if(currencies().some(c=>c.code==code)){toast(code+' is already in the list.','bad');return false}if(!(+fd.rate>0)){toast('Enter how many AED one '+code+' is worth.','bad');return false}await safe(()=>saveSettings({currencies:[...currencies(),{code,name:fd.name.trim()||code,minor:fd.minor.trim(),dec:+fd.dec,rate:+fd.rate}]}),code+' added.')}}),
   rmcur:t=>{const c=t.dataset.c;confirmBox('Remove '+c+'?','Saved quotes and invoices in '+c+' keep their currency and rate.','Remove',()=>safe(()=>saveSettings({currencies:currencies().filter(x=>x.code!==c)}),c+' removed.'))},
-  signout:()=>{const out=()=>{Q=null;DIRTY=false;AUTH.signOut()};if(DIRTY)confirmBox('Sign out with unsaved changes?','The quote you are editing has changes that are not saved.','Sign out',out);else out()},
+  signout:()=>{const out=()=>{Q=null;DIRTY=false;P=null;PDIRTY=false;ui.poStatus='';ui.poFilter='';AUTH.signOut()};if(DIRTY)confirmBox('Sign out with unsaved changes?','The quote you are editing has changes that are not saved.','Sign out',out);else out()},
   addacc:()=>modal(`<h2>Give someone access</h2><p class="small muted" style="margin:0">Create their login in Firebase first (Authentication &rsaquo; Users &rsaquo; Add user), then add the same email here.</p><label class="f">Email<input name="email" type="email" required autocomplete="off"></label><label class="f">Access<select name="role"><option value="sales">Sales</option><option value="admin">Admin</option></select></label>`,{okLabel:'Give access',onOk:async fd=>{const e=fd.email.trim().toLowerCase();if(!e)return false;await safe(()=>store.put('allowed',e,{email:e,role:fd.role,addedBy:ME,addedAt:today()}),e+' can now sign in.')}}),
   delacc:t=>confirmBox('Remove '+t.dataset.id+'?','They will no longer be able to open Quote Desk. Delete their login in Firebase too if they have left.','Remove access',()=>safe(()=>store.del('allowed',t.dataset.id),'Access removed.'))
 };
+/* ===================== Purchase orders & suppliers =====================
+   POs live in the 'quotes' collection with kind:'po', suppliers in 'customers' with role:'supplier',
+   so the existing Firestore rules cover them. In the app they are kept in state.pos / state.suppliers. */
+const PO_OPEN=['Approved','Sent','Partly received'];
+const isPO=q=>!!q&&q.kind=='po';
+const poApproved=q=>!!q&&['Approved','Sent','Partly received','Received'].includes(q.status);
+const poEditable=q=>!!q&&['Draft','Pending approval','Approved','Sent'].includes(q.status);
+const poChip=st=>'po-'+String(st||'Draft').split(' ')[0];
+const poSig=q=>JSON.stringify([((q.cust&&q.cust.name)||'').trim().toLowerCase(),curOf(q).code,+q.rate||1,+q.vat||0,+q.disc||0,q.discType||'pct',q.lines.map(l=>[l.desc,+l.qty||0,+l.price||0,+l.disc||0,!!l.noVat,l.uom||''])]);
+const supList=()=>Object.values(state.suppliers||{}).sort((a,b)=>a.name.localeCompare(b.name));
+const supByName=n=>{n=String(n||'').trim().toLowerCase();return n?supList().find(s=>s.name.trim().toLowerCase()==n)||null:null};
+const supCust=sp=>({id:sp.id,name:sp.name,addr:sp.addr||'',trn:sp.trn||'',attn:sp.attn||'',phone:sp.phone||'',email:sp.email||''});
+const posFor=jobId=>Object.values(state.pos||{}).filter(p=>p.jobId==jobId&&p.status!='Cancelled');
+const poNo=n=>`${SET().poPrefix||'PO'}-${n.year}-${String(n.seq).padStart(4,'0')}`;
+let P=null,PDIRTY=false,ppIdx=0;
+const printName=id=>{if(!id)return '';const st=Object.values(state.staff).find(x=>(x.email||'').toLowerCase()==String(id).toLowerCase());return st?st.name:id};
+
+function blankPO(){
+  const s=SET(),ls=lsGet('cc-staff','');
+  return {id:'q'+uid(),kind:'po',docType:'Purchase Order',no:'',year:0,seq:0,rev:0,date:today(),deliveryDate:addDays(today(),7),
+    cust:{id:'',name:'',addr:'',trn:'',attn:'',phone:'',email:''},supId:'',ref:'',subject:'',intro:'',
+    staffId:state.staff[ls]?ls:(Object.keys(state.staff)[0]||''),cur:Object.assign({},AED_CUR),rate:1,
+    lines:[],discType:'pct',disc:0,vat:+s.vat,terms:{payment:s.poPayment,delivery:s.poDelivery},notes:'',
+    deliverTo:s.poDeliverTo||(s.name+'\n'+s.addr),jobId:'',jobNo:'',jobCust:'',
+    status:'Draft',approvedBy:'',approvedAt:'',approvedSig:'',rejectNote:'',sentAt:'',receipts:[],
+    booksBilled:false,booksBillNo:'',createdAt:'',createdBy:'',updatedAt:'',updatedBy:'',log:[]};
+}
+function poFlags(q){
+  const t=today(),f=[];
+  if(q.status=='Pending approval')f.push(['warn','Waiting for approval']);
+  if(q.status=='Draft'&&q.rejectNote)f.push(['bad','Returned: '+q.rejectNote]);
+  if(PO_OPEN.includes(q.status)&&q.deliveryDate&&q.deliveryDate<t)f.push(['bad','Delivery overdue since '+fmtDate(q.deliveryDate)]);
+  else if(PO_OPEN.includes(q.status)&&q.deliveryDate&&q.deliveryDate<=addDays(t,2))f.push(['warn','Delivery due '+fmtDate(q.deliveryDate)]);
+  return f;
+}
+function lastPrice(pid,code,excludeId){
+  let best=null;
+  Object.values(state.pos||{}).forEach(p=>{if(p.id==excludeId||!poApproved(p))return;
+    p.lines.forEach(l=>{if((pid&&l.pid==pid)||(!pid&&code&&l.code==code)){const r={price:toAED(p,(+l.price||0)*(1-(+l.disc||0)/100)),date:p.date,sup:p.cust.name,no:p.no};if(!best||r.date>best.date)best=r}})});
+  return best;
+}
+
+/* ---------- list ---------- */
+function vPOs(){
+  const all=Object.values(state.pos||{}).sort((a,b)=>((b.date||'')+(b.no||'')).localeCompare((a.date||'')+(a.no||'')));
+  const t=today(),f=(ui.poFilter||'').toLowerCase(),pend=all.filter(p=>p.status=='Pending approval');
+  const st=ui.poStatus||(IS_ADMIN&&pend.length?'pending':'open');
+  const match=p=>st=='all'||(st=='pending'?p.status=='Pending approval':st=='draft'?p.status=='Draft':st=='open'?PO_OPEN.includes(p.status):st=='overdue'?(PO_OPEN.includes(p.status)&&p.deliveryDate&&p.deliveryDate<t):p.status==st);
+  const list=all.filter(p=>match(p)&&(!f||((p.no||'')+' '+p.cust.name+' '+(p.jobNo||'')+' '+(p.jobCust||'')+' '+(p.ref||'')).toLowerCase().includes(f)));
+  const sum=a=>a.reduce((s,p)=>s+toAED(p,calc(p).total),0),open=all.filter(p=>PO_OPEN.includes(p.status)),late=open.filter(p=>p.deliveryDate&&p.deliveryDate<t),mon=t.slice(0,7),monA=all.filter(p=>poApproved(p)&&(p.approvedAt||p.date||'').slice(0,7)==mon);
+  $('#app').innerHTML=`<div class="head"><h1>Purchase orders</h1><div class="actions"><button class="btn" data-act="exportpo">Export CSV</button><button class="btn" data-act="go" data-v="suppliers">Suppliers</button><button class="btn pri" data-act="newpo">New PO</button></div></div>
+  ${all.length?`<div class="kpis"><div class="kpi"><span>Waiting for approval</span><b style="${pend.length?'color:var(--warn)':''}">${pend.length}</b><small>AED ${money(sum(pend))}${IS_ADMIN&&pend.length?' · needs you':''}</small></div><div class="kpi"><span>Open orders</span><b>AED ${money(sum(open))}</b><small>${open.length} approved, not fully received</small></div><div class="kpi"><span>Delivery overdue</span><b style="${late.length?'color:var(--bad)':''}">${late.length}</b><small>past the delivery date</small></div><div class="kpi"><span>Approved this month</span><b>AED ${money(sum(monA))}</b><small>${monA.length} order${monA.length==1?'':'s'}</small></div></div>`:''}
+  <div class="panel">${all.length?`<div class="toolbar"><label class="f">Search<input id="pof" value="${esc(ui.poFilter||'')}" placeholder="PO number, supplier, job or customer" data-ui="poFilter"></label>
+  <div class="seg" role="group" aria-label="Status filter">${[['pending','To approve'],['draft','Drafts'],['open','Open'],['overdue','Overdue'],['Received','Received'],['Cancelled','Cancelled'],['all','All']].map(([k,l])=>`<button data-act="postatus" data-v="${k}" aria-pressed="${st==k}">${l}</button>`).join('')}</div></div>
+  ${list.length?`<div class="tbl"><table><thead><tr><th>Number</th><th>Supplier</th><th>Job</th><th>Date</th><th>Delivery by</th><th class="r">Total</th><th>Status</th><th></th></tr></thead><tbody>
+  ${list.map(p=>{const c=calc(p),fl=poFlags(p);return `<tr><td><b>${esc(p.no||'Draft')}</b>${fl.map(([k,x])=>`<div class="flag ${k}">${esc(x)}</div>`).join('')}</td><td>${esc(p.cust.name)}${p.ref?`<div class="small muted">Their quote ${esc(p.ref)}</div>`:''}</td><td class="small">${p.jobNo?`<button class="linkbtn" data-act="openq" data-id="${esc(p.jobId)}">${esc(p.jobNo)}</button><div class="muted">${esc(p.jobCust||'')}</div>`:'<span class="muted">Stock</span>'}</td><td class="num">${fmtDate(p.date)}</td><td class="num">${fmtDate(p.deliveryDate)}</td><td class="r num"><b>${esc(fmtAmt(p,c.total))}</b>${curOf(p).code!='AED'?`<div class="small muted">AED ${money(toAED(p,c.total))}</div>`:''}</td>
+  <td><span class="chip ${poChip(p.status)}">${esc(p.status)}</span>${p.booksBilled?`<div class="small muted">Billed in Books${p.booksBillNo?' · '+esc(p.booksBillNo):''}</div>`:''}</td>
+  <td style="white-space:nowrap"><button class="btn sm" data-act="openpo" data-id="${p.id}">Open</button>${IS_ADMIN&&p.status=='Pending approval'?` <button class="btn sm pri" data-act="poapprovelist" data-id="${p.id}">Approve</button>`:''} <button class="btn sm" data-act="dupo" data-id="${p.id}" title="Copy into a new PO">Copy</button></td></tr>`}).join('')}
+  </tbody></table></div>`:'<div class="empty"><h3>No purchase orders match</h3><p>Try another search or status.</p></div>'}`:`<div class="empty"><h3>No purchase orders yet</h3><p>Open a quote or invoice and press <b>Order from suppliers</b> to turn its lines into POs, one per supplier. Or start one from scratch. Every PO is approved by an admin before it goes to the supplier.</p><button class="btn pri" data-act="newpo">New PO</button></div>`}</div>`;
+}
+
+/* ---------- editor ---------- */
+function vPO(){
+  if(!P)P=blankPO();
+  const s=SET(),cur=curOf(P),ed=CAN_WRITE&&poEditable(P),appr=poApproved(P),staffList=Object.entries(state.staff).sort((a,b)=>a[1].name.localeCompare(b[1].name));
+  const dis=ed?'':'disabled';
+  const f=(lab,path,attrs='',cls='')=>`<label class="f ${cls}">${lab}<input data-pq="${path}" value="${esc(getP(P,path))}" ${attrs} ${dis}></label>`;
+  const curList=currencies().slice();if(!curList.some(c=>c.code==cur.code))curList.push(Object.assign({rate:P.rate},cur));
+  const jobs=Object.values(state.quotes).filter(q=>q.no&&!['Revised','Lost','Cancelled'].includes(q.status)).sort((a,b)=>(b.date+b.no).localeCompare(a.date+a.no)).slice(0,80);
+  if(P.jobId&&!jobs.some(j=>j.id==P.jobId)&&state.quotes[P.jobId])jobs.unshift(state.quotes[P.jobId]);
+  const canCancel=P.no&&!['Received','Cancelled'].includes(P.status)&&(IS_ADMIN||P.status=='Draft'||P.createdBy==ME);
+  const canReceive=CAN_WRITE&&PO_OPEN.includes(P.status);
+  $('#app').innerHTML=`<div class="head"><div><h1>${P.no?esc(P.no):'New purchase order'}</h1><div class="small muted"><span class="chip ${poChip(P.status)}">${esc(P.status)}</span> ${P.updatedAt?'Last saved '+new Date(P.updatedAt).toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'})+(P.updatedBy?' by '+esc(personName(P.updatedBy)):''):'Not saved yet'}<span id="podirty">${PDIRTY?' · Unsaved changes':''}</span>${appr&&P.approvedBy?' · Approved by '+esc(printName(P.approvedBy))+' on '+fmtDate((P.approvedAt||'').slice(0,10)):''}${P.jobNo?` · For job <button class="linkbtn" data-act="openq" data-id="${esc(P.jobId)}">${esc(P.jobNo)}</button>`:''}${P.booksBilled?' · Billed in Books'+(P.booksBillNo?' ('+esc(P.booksBillNo)+')':''):''}</div></div>
+  <div class="actions">${canCancel?'<button class="btn danger" data-act="pocancel">Cancel PO</button>':''}<button class="btn" data-act="newpo">New</button>${canReceive?'<button class="btn" data-act="poreceive">Receive goods</button>':''}${ed?'<button class="btn" data-act="posave">Save</button>':''}${ed&&P.status=='Draft'&&!IS_ADMIN?'<button class="btn pri" data-act="posubmit">Send for approval</button>':''}${ed&&IS_ADMIN&&['Draft','Pending approval'].includes(P.status)?`${P.status=='Pending approval'?'<button class="btn" data-act="poreject">Return to draft</button>':''}<button class="btn pri" data-act="poapprove">Approve</button>`:''}</div></div>
+  ${P.status=='Pending approval'?`<div class="banner warn">${IS_ADMIN?'Check this order, then approve it or return it to draft with a note.':'Waiting for an admin to approve. You can download and send it to the supplier once it is approved.'}</div>`:''}
+  ${P.status=='Draft'&&P.rejectNote?`<div class="banner warn">Returned by an admin: <b>${esc(P.rejectNote)}</b>. Make the changes, then send it for approval again.</div>`:''}
+  ${P.status=='Draft'&&!P.rejectNote?`<div class="banner info">${IS_ADMIN?'Approve this order when it is ready. It can only be downloaded or sent after approval.':'When the order is ready, press <b>Send for approval</b>. An admin must approve every PO before it can be sent to the supplier.'}</div>`:''}
+  ${['Approved','Sent'].includes(P.status)&&!IS_ADMIN?'<div class="banner info">Approved. If you change the supplier, items, quantities or prices, it goes back to an admin for approval.</div>':''}
+  ${['Partly received','Received','Cancelled'].includes(P.status)?`<div class="banner info">This order is ${esc(P.status.toLowerCase())}, so it can no longer be changed.${P.status=='Partly received'?' Use <b>Receive goods</b> when the rest arrives.':''}</div>`:''}
+  <div class="editor"><div class="stack">
+    <section class="panel"><h2>Supplier</h2><div class="grid">
+      <label class="f span2">Supplier name<input id="supName" data-pq="cust.name" list="supL2" value="${esc(P.cust.name)}" placeholder="Type or choose a saved supplier" autocomplete="off" ${dis}></label><datalist id="supL2">${supList().map(x=>`<option value="${esc(x.name)}">`).join('')}</datalist>
+      ${f('Contact person','cust.attn')}${f('Supplier TRN','cust.trn','inputmode="numeric"')}
+      ${f('Address','cust.addr','','span2')}${f('Phone / WhatsApp','cust.phone','inputmode="tel"')}${f('Email','cust.email','type="email"')}
+    </div></section>
+    <section class="panel"><h2>Order details</h2><div class="grid">
+      ${f('PO date','date','type="date"')}${f('Delivery by','deliveryDate','type="date"')}
+      ${f('Supplier quotation no.','ref','placeholder="Their quote or offer number"')}
+      <label class="f">Prepared by<select data-pq="staffId" ${dis}><option value="">${staffList.length?'Choose a person':'Add staff in Settings'}</option>${staffList.map(([id,x])=>`<option value="${id}" ${P.staffId==id?'selected':''}>${esc(x.name)}</option>`).join('')}</select></label>
+      <label class="f">Currency<select data-po-cur aria-label="Currency" ${dis}>${curList.map(c=>{const ok=c.code=='AED'||+c.rate>0||c.code==cur.code;return `<option value="${esc(c.code)}" ${c.code==cur.code?'selected':''} ${ok?'':'disabled'}>${esc(c.code)} · ${esc(c.name)}${ok?'':' (set a rate in Settings)'}</option>`}).join('')}</select></label>
+      ${cur.code!='AED'?f('Exchange rate: 1 '+esc(cur.code)+' = ? AED','rate','type="number" step="any" min="0"'):''}
+      <label class="f span2">For job (customer quote or invoice)<select data-pq="jobId" ${dis}><option value="">Not linked (stock order)</option>${jobs.map(j=>`<option value="${esc(j.id)}" ${P.jobId==j.id?'selected':''}>${esc(qNo(j))} · ${esc(j.cust.name)}</option>`).join('')}</select></label>
+      <label class="f" style="grid-column:1/-1">Deliver to<textarea data-pq="deliverTo" rows="3" ${dis}>${esc(P.deliverTo)}</textarea></label>
+      ${ed?`<div style="grid-column:1/-1;display:flex;gap:8px;flex-wrap:wrap"><button class="btn sm" data-act="podeliv" data-v="wh">Our warehouse</button>${P.jobId&&state.quotes[P.jobId]?'<button class="btn sm" data-act="podeliv" data-v="cust">Customer\'s address (deliver direct)</button>':''}</div>`:''}
+    </div></section>
+    <section class="panel"><h2>Items <span class="small muted" id="poCount"></span></h2>
+      ${ed?`<div class="picker"><input id="ppick" placeholder="Search products by code or name, then press Enter" autocomplete="off" aria-label="Search products"><ul id="ppickList" hidden></ul></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px"><button class="btn sm" data-act="poaddline">Add a line not in stock</button>${cur.code!='AED'?`<span class="small muted" style="align-self:center">Prices in ${esc(cur.code)}. Product costs are converted at 1 ${esc(cur.code)} = ${+P.rate||0} AED.</span>`:''}</div>`:''}
+      <div class="tbl" id="poItems"></div>
+      <div style="margin-top:14px" id="poTotals"></div>
+    </section>
+    <section class="panel"><h2>Terms on the PO</h2><div class="grid">
+      <label class="f span2">Payment terms<input data-pq="terms.payment" value="${esc(P.terms.payment||'')}" list="poPayList" ${dis}></label><datalist id="poPayList">${['30 days from the date of your invoice','60 days from the date of your invoice','100% advance','50% advance, 50% on delivery','Cash on delivery','PDC 30 days'].map(x=>`<option value="${x}">`).join('')}</datalist>
+      <label class="f span2">Delivery instructions<input data-pq="terms.delivery" value="${esc(P.terms.delivery||'')}" ${dis}></label>
+      <label class="f span2">Notes to the supplier<textarea data-pq="notes" rows="2" ${dis}>${esc(P.notes)}</textarea></label>
+    </div></section>
+    ${(P.receipts||[]).length||(P.log||[]).length?`<section class="panel"><h2>History</h2><div class="list">${(P.receipts||[]).map(r=>`<div class="li"><div><b>Goods received ${fmtDate(r.date)}</b>${r.dn?' · DN '+esc(r.dn):''}<div class="small muted">${r.lines.map(x=>esc(x.qty+' × '+x.desc)).join(' · ')}</div></div><span class="small muted">${esc(personName(r.by))}</span></div>`).join('')}${(P.log||[]).slice(-6).reverse().map(x=>`<div class="li"><span class="small">${esc(x.what)}</span><span class="small muted">${esc(personName(x.by))} · ${new Date(x.at).toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'})}</span></div>`).join('')}</div></section>`:''}
+  </div>
+  <aside class="preview" aria-label="PO preview">
+    <div class="bar"><button class="btn mag" data-act="popdf" ${appr?'':'disabled title="An admin must approve this PO first"'}>Download PDF</button><button class="btn" data-act="pocopy" ${appr?'':'disabled'}>Copy message</button><a class="btn" id="poWa" href="#" target="_blank" rel="noopener" ${appr?'':'hidden'}>WhatsApp</a></div>
+    <div class="pages" id="pages"></div>
+    <p class="small muted" style="margin:0">${appr?'The preview matches the PDF page for page.':'Preview only. The PDF can be downloaded once an admin approves the order.'}</p>
+  </aside></div>`;
+  renderPOItems();schedulePOPreview(true);
+}
+function markPODirty(){PDIRTY=true;const d=$('#podirty');if(d)d.textContent=' · Unsaved changes'}
+function renderPOItems(){
+  const box=$('#poItems');if(!box)return;const d=decOf(P),ed=CAN_WRITE&&poEditable(P),anyRec=P.lines.some(l=>+l.received),dis=ed?'':'disabled';
+  $('#poCount').textContent=P.lines.length?P.lines.length+' line'+(P.lines.length==1?'':'s'):'';
+  const uo=u=>{const U=units(),L=U.concat(u&&!U.includes(u)?[u]:[]);return L.map(x=>`<option ${x==(u||'Nos')?'selected':''}>${esc(x)}</option>`).join('')};
+  box.innerHTML=`<table class="items"><thead><tr><th>Item</th><th>Qty</th><th>Unit</th><th class="r">Unit price</th><th class="r">Disc %</th><th class="r">Amount</th><th class="c" title="Untick for no VAT on a line">VAT</th>${anyRec?'<th class="r">Received</th>':''}<th></th></tr></thead><tbody>
+  ${P.lines.map((l,i)=>{const lp=lastPrice(l.pid,l.code,P.id),w=[],net=(+l.price||0)*(1-(+l.disc||0)/100);
+    if(+l.jobCost>0&&Math.abs(net-l.jobCost)>0.005*Math.max(1,l.jobCost))w.push(`<span class="flag ${net>l.jobCost?'bad':'ok'}">Quoted cost ${money(l.jobCost,d)} (${net>l.jobCost?'+':''}${money(net-l.jobCost,d)})</span>`);
+    if(lp)w.push(`Last paid AED ${money(lp.price)} to ${esc(lp.sup)}, ${fmtDate(lp.date)}`);
+    return `<tr><td class="desc"><input data-pl="${i}.desc" value="${esc(l.desc)}" placeholder="Description" aria-label="Description" ${dis}><input data-pl="${i}.details" value="${esc(l.details||'')}" placeholder="Specs, model or size (optional)" aria-label="Details" ${dis}><div class="small muted">${esc(l.code||'Custom line')}${w.length?' · '+w.join(' · '):''}</div></td>
+    <td><input type="number" min="0" step="any" data-pl="${i}.qty" value="${l.qty}" style="width:62px" aria-label="Quantity" ${dis}></td>
+    <td><select data-pl="${i}.uom" aria-label="Unit" ${dis}>${uo(l.uom)}</select></td>
+    <td><input type="number" min="0" step="any" data-pl="${i}.price" value="${l.price}" style="width:90px" class="r" aria-label="Unit price" ${dis}></td>
+    <td><input type="number" min="0" max="100" step="any" data-pl="${i}.disc" value="${l.disc||0}" style="width:54px" class="r" aria-label="Line discount" ${dis}></td>
+    <td class="r num" data-pamt="${i}"><b>${money(lineAmt(l,d),d)}</b></td>
+    <td class="c"><input type="checkbox" data-plv="${i}" ${l.noVat?'':'checked'} style="width:auto;margin-top:8px" aria-label="Charge VAT on line ${i+1}" ${dis}></td>
+    ${anyRec?`<td class="r num ${(+l.received||0)>=(+l.qty||0)?'flag ok':''}">${+l.received||0} / ${+l.qty||0}</td>`:''}
+    <td><button class="x" data-act="pormline" data-i="${i}" aria-label="Remove line" ${dis}>×</button></td></tr>`}).join('')||`<tr><td colspan="${anyRec?9:8}"><div class="empty" style="padding:16px"><h3>No items yet</h3>Search your products above, or add a line that is not in stock.</div></td></tr>`}
+  </tbody></table>`;
+  renderPOTotals();
+}
+function renderPOTotals(){
+  const tb=$('#poTotals');if(!tb)return;const c=calc(P),cur=curOf(P),dec=decOf(P),M=n=>money(n,dec),fx=cur.code!='AED',ed=CAN_WRITE&&poEditable(P);
+  if(!$('#ptSub')){
+    tb.innerHTML=`<div class="totals"><div><span>Subtotal</span><span id="ptSub"></span></div>
+    <div><span>Discount <span class="seg" style="margin-left:6px"><button data-act="podisctype" data-v="pct">%</button><button data-act="podisctype" data-v="amt">${esc(cur.code)}</button></span></span><input type="number" min="0" step="any" data-pq="disc" value="${P.disc||0}" style="width:96px" class="r" aria-label="Discount"></div>
+    <div class="muted" id="ptNvRow" hidden><span>Not subject to VAT</span><span id="ptNv"></span></div>
+    <div><span>VAT <input type="number" min="0" max="100" step="any" data-pq="vat" value="${P.vat}" style="width:58px;padding:3px 6px" class="r" aria-label="VAT percent"><span id="ptVatOn">%</span></span><span id="ptVat"></span></div>
+    <div class="grand"><span>Total ${esc(cur.code)}</span><span id="ptTot"></span></div><div class="small muted" style="justify-content:flex-end;text-align:right" id="ptAed"></div></div>`;
+    if(!ed)tb.querySelectorAll('input,button').forEach(e=>e.disabled=true);
+  }
+  const has=c.nonTax>0.004;
+  $('#ptSub').textContent=M(c.sub);$('#ptNvRow').hidden=!has;$('#ptNv').textContent=M(c.nonTax);$('#ptVatOn').textContent=has?'% on '+M(c.taxable):'%';$('#ptVat').textContent=M(c.vat);$('#ptTot').textContent=M(c.total);
+  const a=$('#ptAed');a.hidden=!fx;if(fx)a.textContent=(+P.rate>0)?'= AED '+money(toAED(P,c.total))+' at 1 '+cur.code+' = '+(+P.rate)+' AED':'Enter the exchange rate to see the AED amount';
+  tb.querySelectorAll('[data-act="podisctype"]').forEach(b=>b.setAttribute('aria-pressed',String((P.discType=='amt')==(b.dataset.v=='amt'))));
+}
+function updatePOLineAmounts(){const d=decOf(P);P.lines.forEach((l,i)=>{const td=$(`[data-pamt="${i}"]`);if(td)td.innerHTML='<b>'+money(lineAmt(l,d),d)+'</b>'});renderPOTotals()}
+function schedulePOPreview(now){clearTimeout(pvTimer);pvTimer=setTimeout(()=>drawPreview(P),now?0:250);updatePOWa()}
+function poMsg(){const c=calc(P),s=SET(),st=state.staff[P.staffId];
+  return `Dear ${P.cust.attn||P.cust.name||'Sir/Madam'},\n\nPlease find attached our purchase order ${P.no||''} for ${curOf(P).code} ${money(c.total,decOf(P))} including VAT.\nRequired delivery by ${fmtDate(P.deliveryDate)} to:\n${P.deliverTo}\n\nKindly confirm the order and the delivery date, and quote our PO number on your delivery note and invoice.\n\nBest regards,\n${st?st.name+'\n':''}${s.name}\n${s.phone}`}
+function updatePOWa(){const a=$('#poWa');if(!a||!P)return;const ph=String(P.cust.phone||'').replace(/\D/g,'').replace(/^00/,'').replace(/^0(5\d{8})$/,'971$1');a.href='https://wa.me/'+(ph||'')+'?text='+encodeURIComponent(poMsg())}
+
+function pickSupplier(name){
+  const sp=supByName(name);if(!sp){P.supId='';return}
+  P.cust=supCust(sp);P.supId=sp.id;
+  ['attn','trn','addr','phone','email'].forEach(k=>{const e=$(`[data-pq="cust.${k}"]`);if(e)e.value=P.cust[k]});
+  if(sp.terms){P.terms.payment=sp.terms;const e=$('[data-pq="terms.payment"]');if(e)e.value=sp.terms}
+  if(sp.cur&&sp.cur!=curOf(P).code&&!P.lines.length){const c=currencies().find(x=>x.code==sp.cur&&(x.code=='AED'||+x.rate>0));if(c){P.cur={code:c.code,name:c.name,minor:c.minor,dec:c.dec||2};P.rate=c.code=='AED'?1:+c.rate;render()}}
+}
+function changePOCurrency(code){
+  const c=currencies().find(x=>x.code==code)||(curOf(P).code==code?Object.assign({rate:P.rate},curOf(P)):null);if(!c)return render();
+  const oldR=rateOf(P)||1,newR=code=='AED'?1:+c.rate,d=c.dec||2,apply=conv=>{
+    if(conv){const k=oldR/newR;P.lines.forEach(l=>{l.price=rd(l.price*k,d);if(+l.jobCost)l.jobCost=rd(l.jobCost*k,d)});if(P.discType=='amt')P.disc=rd((+P.disc||0)*k,d)}
+    P.cur={code:c.code,name:c.name,minor:c.minor,dec:d};P.rate=newR;markPODirty();render()};
+  if(!(newR>0)){toast('Set a rate for '+code+' in Settings first.','bad');return render()}
+  if(!P.lines.length||curOf(P).code==code)return apply(false);
+  const m=modal(`<h2>Convert the prices to ${esc(code)}?</h2><p class="muted" style="margin:0">The prices are in ${esc(curOf(P).code)} now. Convert them at 1 ${esc(code)} = ${newR} AED, or keep the numbers and only change the currency.</p>`,{okLabel:'Convert prices',onOk:()=>apply(true)});
+  const keep=document.createElement('button');keep.type='button';keep.className='btn';keep.textContent='Keep the numbers';keep.onclick=()=>{m.remove();apply(false)};
+  m.querySelector('.foot').insertBefore(keep,m.querySelector('.foot [type=submit]'));m.querySelector('[data-close]').addEventListener('click',()=>render());
+}
+function showPOPick(){const el=$('#ppick'),ul=$('#ppickList');if(!el)return;const r=pickResults(el.value);
+  if(!el.value.trim()){ul.hidden=true;return}
+  ul.innerHTML=r.length?r.map((p,i)=>`<li data-act="poPick" data-id="${p.id}" class="${i==ppIdx?'on':''}"><div><b>${esc(p.desc)}</b><div class="small muted">${esc(p.code)}${p.sup?' · usually from '+esc(p.sup):''}</div></div><span class="num">Cost AED ${money(p.cost||0)}<div class="small muted r">${+p.stock||0} in stock${+p.min?' · min '+(+p.min):''}</div></span></li>`).join(''):`<li data-act="poaddline" data-desc="${esc(el.value)}"><div><b>No product matches “${esc(el.value)}”</b><div class="small muted">Add it as a custom line</div></div></li>`;
+  ul.hidden=false}
+function addPOProduct(p){
+  const ex=P.lines.find(l=>l.pid==p.id);
+  if(ex){ex.qty=(+ex.qty||0)+1;toast('Quantity increased for '+p.code)}
+  else{const r=rateOf(P)||1,d=decOf(P);P.lines.push({lid:uid(),pid:p.id,code:p.code,desc:p.desc,details:p.details||'',uom:p.uom||'Nos',qty:Math.max(1,(+p.min||0)-(+p.stock||0)>0?(+p.min-(+p.stock)):1),price:rd((+p.cost||0)/r,d),disc:0,noVat:!!p.noVat,received:0})}
+  if(!P.cust.name&&p.sup){P.cust.name=p.sup;pickSupplier(p.sup);const e=$('#supName');if(e)e.value=p.sup}
+  const el=$('#ppick');if(el){el.value='';$('#ppickList').hidden=true}ppIdx=0;markPODirty();renderPOItems();schedulePOPreview();el&&el.focus();
+}
+
+/* ---------- save, approve, send, receive ---------- */
+function validatePO(strict){
+  if(!P.cust.name.trim())return 'Choose or type the supplier first.';
+  if(!P.lines.length)return 'Add at least one item.';
+  if(P.lines.some(l=>!String(l.desc||'').trim()))return 'Every line needs a description.';
+  if(curOf(P).code!='AED'&&!(+P.rate>0))return 'Enter the exchange rate for '+curOf(P).code+'.';
+  if(strict&&P.lines.some(l=>!(+l.qty>0)||!(+l.price>0)))return 'Every line needs a quantity and a unit price.';
+  if(strict&&!P.deliveryDate)return 'Enter the delivery date.';
+  return '';
+}
+async function ensureSupplierRec(cu){
+  const nm=cu.name.trim();let sp=supByName(nm);
+  if(!sp){sp={id:'v'+uid(),role:'supplier',name:nm,attn:cu.attn||'',phone:cu.phone||'',email:cu.email||'',trn:cu.trn||'',addr:cu.addr||'',terms:'',cur:'',notes:'',createdAt:today()};await store.put('customers',sp.id,sp);state.suppliers[sp.id]=sp}
+  else{const upd=Object.assign(clean(sp),...['attn','phone','email','trn','addr'].filter(k=>cu[k]&&!sp[k]).map(k=>({[k]:cu[k]})));if(JSON.stringify(upd)!==JSON.stringify(sp)){await store.put('customers',sp.id,upd);state.suppliers[sp.id]=upd}}
+  return sp;
+}
+async function savePO(action='save'){
+  if(!CAN_WRITE){toast('You have view-only access.','bad');return false}
+  const live=P.no?state.pos[P.id]:null;
+  if(live&&!poEditable(live)){toast('This PO is '+live.status.toLowerCase()+' and can no longer be changed.','bad');P=clean(live);PDIRTY=false;render();return false}
+  if(action=='approve'&&!IS_ADMIN){toast('Only an admin can approve purchase orders.','bad');return false}
+  const err=validatePO(action!='save');if(err){toast(err,'bad');return false}
+  let ok=false,msg='';
+  await safe(async()=>{
+    if(!P.no){const n=await nextNumber('po');P.year=n.year;P.seq=n.seq;P.no=poNo(n);P.createdAt=new Date().toISOString();P.createdBy=ME||''}
+    const sp=await ensureSupplierRec(P.cust);P.supId=sp.id;P.cust.id=sp.id;
+    if(live){/* another person may have approved, received or billed it meanwhile */
+      ['status','approvedBy','approvedAt','approvedSig','rejectNote','sentAt','receipts','booksBilled','booksBillNo'].forEach(k=>{if(live[k]!==undefined)P[k]=clean(live[k])});
+      P.log=clean(live.log||[]);P.lines.forEach(l=>{const o=(live.lines||[]).find(x=>x.lid==l.lid);l.received=o?(+o.received||0):0});
+    }
+    const sig=poSig(P),now=new Date().toISOString();
+    if(action=='submit'){P.status='Pending approval';P.rejectNote='';stamp(P,'Sent for approval');msg=P.no+' sent to an admin for approval.'}
+    else if(action=='approve'){P.status=poApproved(P)?P.status:'Approved';P.approvedBy=ME;P.approvedAt=now;P.approvedSig=sig;P.rejectNote='';stamp(P,'Approved');msg=P.no+' approved. It can now be sent to the supplier.'}
+    else if(poApproved(P)&&P.approvedSig!==sig){
+      if(IS_ADMIN){P.approvedBy=ME;P.approvedAt=now;P.approvedSig=sig;stamp(P,'Changed and re-approved');msg='Saved and re-approved.'}
+      else{P.status='Pending approval';P.approvedBy='';P.approvedAt='';P.approvedSig='';stamp(P,'Changed after approval, sent for approval again');msg='Saved. The order changed, so it needs an admin\'s approval again.'}
+    }
+    else stamp(P,live?'Edited':'Created');
+    if(P.staffId)lsSet('cc-staff',P.staffId);
+    await store.put('quotes',P.id,P);state.pos[P.id]=clean(P);ok=true;PDIRTY=false;
+  },null);
+  if(ok){toast(msg||('Saved as '+P.no));render()}
+  return ok;
+}
+async function poSetStatus(id,fn,okMsg){
+  const live=state.pos[id];if(!live)return;const doc=clean(live);fn(doc);
+  await safe(async()=>{await store.put('quotes',doc.id,doc);state.pos[doc.id]=doc},okMsg);
+  if(P&&P.id==id){P=clean(doc);PDIRTY=false}render();
+}
+function approveFromList(id){
+  const p=state.pos[id];if(!p||!IS_ADMIN)return;const c=calc(p);
+  confirmBox('Approve '+p.no+'?',p.cust.name+' · '+fmtAmt(p,c.total)+(p.jobNo?' · for '+p.jobNo:'')+'. After approval it can be sent to the supplier.','Approve',()=>poSetStatus(id,d=>{d.status='Approved';d.approvedBy=ME;d.approvedAt=new Date().toISOString();d.approvedSig=poSig(d);d.rejectNote='';stamp(d,'Approved')},p.no+' approved.'),false);
+}
+function poReject(){
+  if(!IS_ADMIN||!P.no)return;
+  modal(`<h2>Return ${esc(P.no)} to draft</h2><label class="f">What needs to change?<textarea name="why" rows="3" required placeholder="e.g. Get a second quote for the drills"></textarea></label>`,{okLabel:'Return to draft',onOk:async fd=>{const why=(fd.why||'').trim();if(!why){toast('Add a short note for the person who made it.','bad');return false}
+    await poSetStatus(P.id,d=>{d.status='Draft';d.rejectNote=why;d.approvedBy='';d.approvedAt='';d.approvedSig='';stamp(d,'Returned to draft: '+why)},'Returned to draft.')}});
+}
+function poCancel(){
+  const p=state.pos[P.id];if(!p)return;const rec=p.lines.some(l=>+l.received);
+  confirmBox('Cancel '+p.no+'?',(rec?'Goods already received stay in stock. ':'')+'Tell the supplier too if the order was already sent. This cannot be undone.','Cancel PO',()=>poSetStatus(p.id,d=>{d.status='Cancelled';stamp(d,'Cancelled')},p.no+' cancelled.'));
+}
+async function poPdf(){
+  if(!window.jspdf){toast('The PDF tools did not load. Check your connection and reload.','bad');return}
+  if(PDIRTY){const ok=await savePO('save');if(!ok)return}
+  if(!poApproved(P)){toast('An admin must approve this PO before it can be downloaded.','bad');return}
+  const s=SET();await Promise.all([s.stampImg,s.signImg].filter(Boolean).map(loadImg));
+  const doc=toPdf(compose(P));doc.setProperties({title:P.no,subject:'Purchase order',author:s.name,creator:'CityCube Quote Desk'});
+  const name=(P.no+'_'+(P.cust.name||'supplier')).replace(/[^\w.\-]+/g,'_').slice(0,90)+'.pdf';
+  if(await saveFile(name,doc.output('blob'))&&P.status=='Approved')
+    modal(`<h2>Mark ${esc(P.no)} as sent?</h2><p class="muted" style="margin:0">Press this once you have sent the PO to ${esc(P.cust.name)}.</p>`,{okLabel:'Mark as sent',onOk:()=>poSetStatus(P.id,d=>{d.status='Sent';d.sentAt=new Date().toISOString();stamp(d,'Sent to supplier')},'Marked as sent.')});
+}
+function poReceive(){
+  const live=state.pos[P.id];if(!live)return;const doc=clean(live);
+  const rows=doc.lines.map((l,i)=>({l,i,rem:Math.max(0,(+l.qty||0)-(+l.received||0))}));
+  modal(`<h2>Receive goods for ${esc(doc.no)}</h2><p class="small muted" style="margin:0">Enter what arrived. Items from your product list are added to stock.</p>
+  <div class="grid"><label class="f">Date received<input type="date" name="date" value="${today()}"></label><label class="f">Supplier delivery note no.<input name="dn"></label></div>
+  <div class="tbl"><table><thead><tr><th>Item</th><th class="r">Ordered</th><th class="r">Received</th><th class="r">Receiving now</th></tr></thead><tbody>
+  ${rows.map(r=>`<tr><td>${esc(r.l.desc)}<div class="small muted">${r.l.pid&&state.products[r.l.pid]?'Stock now '+(+state.products[r.l.pid].stock||0)+' '+esc(r.l.uom||''):'Not a stock item'}</div></td><td class="r num">${+r.l.qty||0}</td><td class="r num">${+r.l.received||0}</td><td class="r"><input type="number" name="r${r.i}" min="0" step="any" value="${r.rem}" style="width:80px" class="r"></td></tr>`).join('')}
+  </tbody></table></div>
+  ${IS_ADMIN?'<label class="f" style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="cost" style="width:auto"> Also update each product\'s cost price to this PO\'s price (in AED)</label>':''}`,{okLabel:'Receive goods',wide:true,onOk:async fd=>{
+    const rec={at:new Date().toISOString(),date:fd.date||today(),by:ME||'',dn:(fd.dn||'').trim(),lines:[]};let stockN=0,fail=false;
+    for(const r of rows){const q=Math.max(0,+fd['r'+r.i]||0);if(!q)continue;const l=doc.lines[r.i];l.received=(+l.received||0)+q;rec.lines.push({lid:l.lid,desc:l.desc,qty:q});
+      const p=l.pid&&state.products[l.pid];
+      if(p){const upd=Object.assign(clean(p),{stock:(+p.stock||0)+q});if(IS_ADMIN&&fd.cost)upd.cost=rd(toAED(doc,(+l.price||0)*(1-(+l.disc||0)/100)),2);
+        try{await store.put('products',p.id,upd);state.products[p.id]=upd;stockN++}catch(e){fail=true}}}
+    if(!rec.lines.length){toast('Enter the quantity received.','bad');return false}
+    doc.receipts=[...(doc.receipts||[]),rec];doc.status=doc.lines.every(l=>(+l.received||0)>=(+l.qty||0))?'Received':'Partly received';
+    stamp(doc,'Goods received'+(rec.dn?' (DN '+rec.dn+')':''));
+    await safe(async()=>{await store.put('quotes',doc.id,doc);state.pos[doc.id]=doc},null);
+    P=clean(doc);PDIRTY=false;render();
+    toast(fail?'Receipt saved, but some stock could not be updated. Ask an admin to check the Firestore rules.':(doc.status=='Received'?'All goods received. ':'Partly received. ')+(stockN?stockN+' product'+(stockN==1?'':'s')+' added to stock.':''),fail?'bad':'');
+  }});
+}
+
+/* ---------- order from a customer job ---------- */
+function orderFrom(id){
+  const src=state.quotes[id];if(!src||!src.no){toast('Save it first.','bad');return}
+  if(DIRTY&&Q&&Q.id==id){toast('Save your changes first.','bad');return}
+  const ordered={};posFor(id).forEach(p=>p.lines.forEach(l=>{if(l.jobLid)ordered[l.jobLid]=(ordered[l.jobLid]||0)+(+l.qty||0)}));
+  const rows=src.lines.map((l,i)=>{const prod=l.pid&&state.products[l.pid],guess=supByName(l.sup)||(prod&&supByName(prod.sup))||null;
+    return {l,i,rem:Math.max(0,(+l.qty||0)-(ordered[l.lid]||0)),sup:guess?guess.name:(l.sup||(prod&&prod.sup)||'')}});
+  const done=posFor(id);
+  modal(`<h2>Order from suppliers for ${esc(qNo(src))}</h2><p class="small muted" style="margin:0">Tick the lines to buy and choose each supplier. One draft PO is made per supplier, for you to check and send for approval.${done.length?' Already ordered on '+done.map(p=>esc(p.no)).join(', ')+'.':''}</p>
+  <div class="tbl"><table><thead><tr><th></th><th>Item</th><th class="r">Qty</th><th>Supplier</th><th class="r">Quoted cost</th></tr></thead><tbody>
+  ${rows.map(r=>`<tr><td><input type="checkbox" name="on${r.i}" ${r.rem>0&&!r.l.noVat?'checked':''} style="width:auto" aria-label="Order ${esc(r.l.desc)}"></td><td>${esc(r.l.desc)}<div class="small muted">${ordered[r.l.lid]?'Already ordered '+ordered[r.l.lid]+' of '+(+r.l.qty||0):(r.l.pid&&state.products[r.l.pid]?'In stock: '+(+state.products[r.l.pid].stock||0):'')}</div></td><td><input type="number" name="q${r.i}" value="${r.rem||+r.l.qty||0}" min="0" step="any" style="width:72px" class="r"></td><td><input name="s${r.i}" value="${esc(r.sup)}" list="supLm" placeholder="Supplier" style="min-width:160px"></td><td class="r num">${money(+r.l.cost||0,decOf(src))}</td></tr>`).join('')}
+  </tbody></table></div><datalist id="supLm">${supList().map(x=>`<option value="${esc(x.name)}">`).join('')}</datalist>`,{okLabel:'Create draft POs',wide:true,onOk:async fd=>{
+    const groups={};let missing=false;
+    rows.forEach(r=>{if(!fd['on'+r.i])return;const q=+fd['q'+r.i]||0,sn=(fd['s'+r.i]||'').trim();if(!q)return;if(!sn){missing=true;return}const k=sn.toLowerCase();(groups[k]=groups[k]||{name:sn,lines:[]}).lines.push({r,q})});
+    if(missing){toast('Choose a supplier for every ticked line.','bad');return false}
+    const gs=Object.values(groups);if(!gs.length){toast('Tick at least one line with a quantity.','bad');return false}
+    const made=[];
+    await safe(async()=>{for(const g of gs){
+      const sp=await ensureSupplierRec({name:g.name});
+      const po=blankPO(),c=sp.cur&&currencies().find(x=>x.code==sp.cur&&(x.code=='AED'||+x.rate>0))||AED_CUR,rate=c.code=='AED'?1:+c.rate,d=c.dec||2,k=rateOf(src)/rate;
+      Object.assign(po,{cust:supCust(sp),supId:sp.id,cur:{code:c.code,name:c.name,minor:c.minor,dec:d},rate,jobId:src.id,jobNo:qNo(src),jobCust:src.cust.name,staffId:src.staffId||po.staffId});
+      if(sp.terms)po.terms.payment=sp.terms;
+      po.lines=g.lines.map(({r,q})=>({lid:uid(),pid:r.l.pid||'',code:r.l.code||'',desc:r.l.desc,details:r.l.details||'',uom:r.l.uom||'Nos',qty:q,price:rd((+r.l.cost||0)*k,d),disc:0,noVat:false,jobLid:r.l.lid,jobCost:rd((+r.l.cost||0)*k,d),received:0}));
+      const n=await nextNumber('po');po.year=n.year;po.seq=n.seq;po.no=poNo(n);po.createdAt=new Date().toISOString();po.createdBy=ME||'';stamp(po,'Created from '+qNo(src));
+      await store.put('quotes',po.id,po);state.pos[po.id]=po;made.push(po)}},null);
+    if(!made.length)return;
+    toast(made.length+' draft PO'+(made.length>1?'s':'')+' created: '+made.map(p=>p.no).join(', ')+'. Check '+(made.length>1?'them':'it')+', then send for approval.');
+    if(made.length==1){P=clean(made[0]);PDIRTY=false;go('po')}else{ui.poStatus='draft';go('pos')}
+  }});
+}
+
+/* ---------- suppliers ---------- */
+function vSuppliers(){
+  const f=(ui.sFilter||'').toLowerCase(),st={};
+  Object.values(state.pos||{}).forEach(p=>{const k=p.supId||p.cust.name.toLowerCase(),x=st[k]=st[k]||{open:0,total:0,last:''};if(PO_OPEN.includes(p.status))x.open++;if(poApproved(p))x.total+=toAED(p,calc(p).total);if((p.date||'')>x.last)x.last=p.date});
+  const all=supList(),list=all.filter(s=>!f||(s.name+' '+(s.trn||'')+' '+(s.phone||'')+' '+(s.email||'')+' '+(s.attn||'')).toLowerCase().includes(f));
+  $('#app').innerHTML=`<div class="head"><h1>Suppliers</h1><div class="actions"><button class="btn" data-act="go" data-v="pos">Purchase orders</button><button class="btn pri" data-act="editsup" ${CAN_WRITE?'':'disabled'}>Add supplier</button></div></div>
+  <div class="panel">${all.length?`<div class="toolbar"><label class="f">Search<input id="sf" value="${esc(ui.sFilter||'')}" placeholder="Name, TRN, phone or email" data-ui="sFilter"></label></div>
+  <div class="tbl"><table><thead><tr><th>Supplier</th><th>Contact</th><th>TRN</th><th>Payment terms</th><th class="r">Open POs</th><th class="r">Ordered AED</th><th>Last PO</th><th></th></tr></thead><tbody>
+  ${list.map(s=>{const x=st[s.id]||st[s.name.toLowerCase()]||{open:0,total:0,last:''};return `<tr><td><b>${esc(s.name)}</b>${s.addr?`<div class="small muted">${esc(s.addr)}</div>`:''}</td><td class="small">${esc(s.attn||'')}${s.phone?'<br>'+esc(s.phone):''}${s.email?'<br>'+esc(s.email):''}</td><td class="small num">${esc(s.trn||'')}</td><td class="small">${esc(s.terms||'')}${s.cur&&s.cur!='AED'?'<br>Prices in '+esc(s.cur):''}</td><td class="r num">${x.open}</td><td class="r num">${money(x.total)}</td><td class="small num">${fmtDate(x.last)}</td>
+  <td style="white-space:nowrap"><button class="btn sm" data-act="newposup" data-id="${s.id}">New PO</button> <button class="btn sm" data-act="editsup" data-id="${s.id}" ${CAN_WRITE?'':'disabled'}>Edit</button> <button class="x" data-act="delsup" data-id="${s.id}" aria-label="Delete ${esc(s.name)}" ${IS_ADMIN?'':'hidden'}>×</button></td></tr>`}).join('')}
+  </tbody></table></div>${list.length?'':'<p class="muted">No suppliers match.</p>'}`:`<div class="empty"><h3>No suppliers yet</h3><p>Suppliers are saved automatically the first time you save a PO for them. You can also add them here with their TRN, payment terms and usual currency.</p><button class="btn pri" data-act="editsup" ${CAN_WRITE?'':'disabled'}>Add a supplier</button></div>`}</div>`;
+}
+function editSupplier(id){
+  const sp=id?clean(state.suppliers[id]):{id:'v'+uid(),role:'supplier',name:'',attn:'',phone:'',email:'',trn:'',addr:'',terms:'',cur:'',notes:'',createdAt:today()};
+  modal(`<h2>${id?'Edit supplier':'Add a supplier'}</h2><div class="grid"><label class="f span2">Company name<input name="name" required value="${esc(sp.name)}"></label><label class="f">Contact person<input name="attn" value="${esc(sp.attn||'')}"></label><label class="f">TRN<input name="trn" value="${esc(sp.trn||'')}" inputmode="numeric"></label><label class="f span2">Address<input name="addr" value="${esc(sp.addr||'')}"></label><label class="f">Phone / WhatsApp<input name="phone" value="${esc(sp.phone||'')}" inputmode="tel"></label><label class="f">Email<input name="email" type="email" value="${esc(sp.email||'')}"></label><label class="f">Payment terms<input name="terms" value="${esc(sp.terms||'')}" placeholder="e.g. 30 days from the date of your invoice"></label><label class="f">Usual currency<select name="cur"><option value="">AED</option>${currencies().filter(c=>c.code!='AED').map(c=>`<option ${sp.cur==c.code?'selected':''}>${esc(c.code)}</option>`).join('')}</select></label><label class="f span2">Notes (internal)<input name="notes" value="${esc(sp.notes||'')}" placeholder="e.g. what they supply, bank details"></label></div>`,
+  {okLabel:id?'Save supplier':'Add supplier',onOk:async fd=>{const nm=fd.name.trim();if(supList().some(x=>x.id!=sp.id&&x.name.trim().toLowerCase()==nm.toLowerCase())){toast(nm+' is already in your suppliers.','bad');return false}
+    Object.assign(sp,{name:nm,attn:fd.attn.trim(),trn:fd.trn.trim(),addr:fd.addr.trim(),phone:fd.phone.trim(),email:fd.email.trim(),terms:fd.terms.trim(),cur:fd.cur,notes:fd.notes.trim(),role:'supplier'});await safe(()=>store.put('customers',sp.id,sp),'Supplier saved.')}});
+}
+function startPO(prefill){const go2=()=>{P=blankPO();if(prefill)Object.assign(P,prefill);PDIRTY=false;go('po')};if(PDIRTY&&VIEW=='po')confirmBox('Discard unsaved changes?','The PO you are editing has changes that are not saved.','Discard',go2);else go2()}
+function openPO(id){const p=state.pos[id];if(!p)return;const o=()=>{P=clean(p);PDIRTY=false;go('po')};if(PDIRTY&&VIEW=='po'&&P&&P.id!=id)confirmBox('Discard unsaved changes?','The PO you are editing has changes that are not saved.','Discard',o);else o()}
+Object.assign(ACT,{
+  newpo:()=>startPO(), openpo:t=>openPO(t.dataset.id), posave:()=>savePO('save'), posubmit:()=>savePO('submit'),
+  poapprove:()=>{if(PDIRTY||!P.no||P.status=='Draft')savePO('approve');else poSetStatus(P.id,d=>{d.status='Approved';d.approvedBy=ME;d.approvedAt=new Date().toISOString();d.approvedSig=poSig(d);d.rejectNote='';stamp(d,'Approved')},P.no+' approved.')},
+  poapprovelist:t=>approveFromList(t.dataset.id), poreject:()=>poReject(), pocancel:()=>poCancel(), poreceive:()=>poReceive(), popdf:()=>poPdf(),
+  pocopy:async()=>{const txt=poMsg();try{await navigator.clipboard.writeText(txt);toast('Message copied. Paste it into WhatsApp or email and attach the PDF.')}catch(e){modal(`<h2>Copy this message</h2><textarea rows="10" readonly id="cpy">${esc(txt)}</textarea>`,{okLabel:'Done'});setTimeout(()=>{const a=$('#cpy');a&&a.select()},30)}},
+  poaddline:t=>{P.lines.push({lid:uid(),pid:'',code:'',desc:t.dataset.desc||'',details:'',uom:'Nos',qty:1,price:0,disc:0,noVat:false,received:0});const pk=$('#ppick');if(pk){pk.value='';$('#ppickList').hidden=true}markPODirty();renderPOItems();schedulePOPreview();const ins=$$('[data-pl$=".desc"]');ins.length&&ins.at(-1).focus()},
+  pormline:t=>{P.lines.splice(+t.dataset.i,1);markPODirty();renderPOItems();schedulePOPreview()},
+  poPick:t=>{const p=state.products[t.dataset.id];p&&addPOProduct(p)},
+  podisctype:t=>{P.discType=t.dataset.v;markPODirty();renderPOTotals();schedulePOPreview()},
+  podeliv:t=>{const s=SET(),j=state.quotes[P.jobId];P.deliverTo=t.dataset.v=='cust'&&j?[j.cust.name,j.cust.attn?'Attn: '+j.cust.attn:'',j.cust.addr,j.cust.phone].filter(Boolean).join('\n'):(s.poDeliverTo||(s.name+'\n'+s.addr));const e=$('[data-pq="deliverTo"]');if(e)e.value=P.deliverTo;markPODirty();schedulePOPreview()},
+  postatus:t=>{ui.poStatus=t.dataset.v;render()},
+  dupo:t=>{const p=state.pos[t.dataset.id];if(!p)return;startPO(Object.assign(clean(p),{id:'q'+uid(),no:'',year:0,seq:0,date:today(),deliveryDate:addDays(today(),7),status:'Draft',approvedBy:'',approvedAt:'',approvedSig:'',rejectNote:'',sentAt:'',receipts:[],booksBilled:false,booksBillNo:'',createdAt:'',createdBy:'',updatedAt:'',updatedBy:'',log:[],lines:p.lines.map(l=>Object.assign(clean(l),{lid:uid(),received:0}))}));PDIRTY=true},
+  editsup:t=>editSupplier(t.dataset.id), delsup:t=>{const s=state.suppliers[t.dataset.id];confirmBox('Delete '+s.name+'?','Saved POs keep the supplier details printed on them.','Delete supplier',()=>safe(()=>store.del('customers',s.id),'Supplier deleted.'))},
+  newposup:t=>{const s=state.suppliers[t.dataset.id];if(!s)return;const pf={cust:supCust(s),supId:s.id};if(s.terms)pf.terms={payment:s.terms,delivery:SET().poDelivery};const c=s.cur&&currencies().find(x=>x.code==s.cur&&+x.rate>0);if(c){pf.cur={code:c.code,name:c.name,minor:c.minor,dec:c.dec||2};pf.rate=+c.rate}startPO(pf)},
+  orderfrom:t=>orderFrom(t.dataset.id),
+  exportpo:()=>{const rows=[['PO number','PO date','Delivery by','Supplier','Supplier TRN','Supplier quote','Job','Customer','Status','Approved by','Approved on','Currency','Rate to AED','Net','VAT','Total','Total AED','Lines received','Billed in Books']];Object.values(state.pos||{}).sort((a,b)=>(a.no||'').localeCompare(b.no||'')).forEach(p=>{const c=calc(p);rows.push([p.no,p.date,p.deliveryDate,p.cust.name,p.cust.trn,p.ref,p.jobNo,p.jobCust,p.status,personName(p.approvedBy),(p.approvedAt||'').slice(0,10),curOf(p).code,rateOf(p),c.net,c.vat,c.total,rd(toAED(p,c.total)),p.lines.filter(l=>(+l.received||0)>=(+l.qty||0)).length+'/'+p.lines.length,p.booksBilled?(p.booksBillNo||'Yes'):''])});saveFile('citycube-purchase-orders-'+today()+'.csv',toCSV(rows))}
+});
+
 document.addEventListener('click',e=>{
   const t=e.target.closest('[data-act]');
   if(t&&!t.disabled&&ACT[t.dataset.act]){if(t.tagName=='A')return;e.preventDefault();ACT[t.dataset.act](t,e);return}
-  if(!e.target.closest('.picker')){const ul=$('#pickList');if(ul)ul.hidden=true}
+  if(!e.target.closest('.picker')){const ul=$('#pickList');if(ul)ul.hidden=true;const u2=$('#ppickList');if(u2)u2.hidden=true}
 });
 document.addEventListener('input',e=>{
   const t=e.target;
+  if(t.dataset.pq&&P&&VIEW=='po'){const k=t.dataset.pq;let v=t.type=='checkbox'?t.checked:t.value;if(['disc','vat','rate'].includes(k))v=+v||0;setP(P,k,v);markPODirty();
+    if(k=='cust.name')pickSupplier(v);if(k=='jobId'){const j=state.quotes[v];P.jobNo=j?qNo(j):'';P.jobCust=j?j.cust.name:''}if(['disc','vat','rate'].includes(k))renderPOTotals();schedulePOPreview();return}
+  if(t.dataset.pl&&P&&VIEW=='po'){const[i,k]=t.dataset.pl.split('.');const l=P.lines[+i];if(!l)return;l[k]=['qty','price','disc'].includes(k)?Math.max(0,+t.value||0):t.value;markPODirty();if(['qty','price','disc'].includes(k))updatePOLineAmounts();schedulePOPreview();return}
+  if(t.id=='ppick'){ppIdx=0;showPOPick();return}
   if(t.dataset.q&&Q){let v=t.type=='checkbox'?t.checked:t.value;if(['validDays','disc','vat','rate','dueDays','freight','insurance'].includes(t.dataset.q))v=+v||0;setP(Q,t.dataset.q,v);markDirty();
     if(t.dataset.q=='cust.name')pickCustomer(v);if(['disc','vat','rate','freight','insurance'].includes(t.dataset.q))renderTotals();
     schedulePreview();return}
@@ -1129,6 +1501,9 @@ document.addEventListener('input',e=>{
 });
 document.addEventListener('change',async e=>{
   const t=e.target;
+  if(t.dataset.plv!=null&&P&&VIEW=='po'){const l=P.lines[+t.dataset.plv];if(l){l.noVat=!t.checked;markPODirty();renderPOTotals();schedulePOPreview()}return}
+  if(t.matches('[data-po-cur]')&&P){changePOCurrency(t.value);return}
+  if(t.dataset.lv!=null&&Q){const l=Q.lines[+t.dataset.lv];if(l){l.noVat=!t.checked;markDirty();renderTotals();schedulePreview()}return}
   if(t.dataset.q=='docType'&&Q){const s=SET(),toInv=['Tax Invoice','Commercial Invoice'].includes(Q.docType);
     if(toInv&&!isInv(Q)){Q.kind='invoice';Q.status='Unpaid';Q.deductStock=true;if(Q.terms.payment==s.payment)Q.terms.payment=s.invPayment;if(Q.terms.delivery==s.delivery)Q.terms.delivery='';if(!Q.dueDays)Q.dueDays=+s.dueDays||0}
     else if(!toInv&&isInv(Q)&&!Q.no){Q.kind='quote';Q.status='Draft';Q.deductStock=false;if(Q.terms.payment==s.invPayment)Q.terms.payment=s.payment;if(!Q.terms.delivery)Q.terms.delivery=s.delivery}
@@ -1148,6 +1523,8 @@ document.addEventListener('change',async e=>{
   if(t.id=='restoreF'&&t.files[0])restore(t.files[0]);
 });
 document.addEventListener('keydown',e=>{
+  if(e.target.id=='ppick'){const r=pickResults(e.target.value);if(e.key=='ArrowDown'){ppIdx=Math.min(r.length-1,ppIdx+1);showPOPick();e.preventDefault()}else if(e.key=='ArrowUp'){ppIdx=Math.max(0,ppIdx-1);showPOPick();e.preventDefault()}else if(e.key=='Enter'){e.preventDefault();if(r[ppIdx])addPOProduct(r[ppIdx]);else if(e.target.value.trim())ACT.poaddline({dataset:{desc:e.target.value.trim()}})}else if(e.key=='Escape')$('#ppickList').hidden=true;return}
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()=='s'&&VIEW=='po'){e.preventDefault();savePO('save');return}
   if(e.target.id=='pick'){const r=pickResults(e.target.value);
     if(e.key=='ArrowDown'){pickIdx=Math.min(r.length-1,pickIdx+1);showPick();e.preventDefault()}
     else if(e.key=='ArrowUp'){pickIdx=Math.max(0,pickIdx-1);showPick();e.preventDefault()}
@@ -1160,7 +1537,7 @@ window.addEventListener('resize',()=>{if(VIEW=='quote')schedulePreview()});
 /* ---------- start ---------- */
 function attach(){
   store.unsubs.forEach(u=>{try{u()}catch(e){}});store.unsubs=[];
-  ['products','customers','quotes','staff','settings','allowed'].forEach(col=>store.watch(col,m=>{state[col]=m;
+  ['products','customers','quotes','staff','settings','allowed'].forEach(col=>store.watch(col,m=>{if(col=='quotes'){const a={},b={};for(const id in m)(m[id]&&m[id].kind=='po'?b:a)[id]=m[id];state.quotes=a;state.pos=b}else if(col=='customers'){const a={},b={};for(const id in m)(m[id]&&m[id].role=='supplier'?b:a)[id]=m[id];state.customers=a;state.suppliers=b}else state[col]=m;
     if(col=='quotes')resolvePeople(Object.values(m).map(q=>q.updatedBy));
     if(col=='settings'&&VIEW=='settings'){const ae=document.activeElement;if(ae&&ae.dataset&&ae.dataset.s)return}
     onData()}));
@@ -1198,7 +1575,7 @@ async function boot(){
   const slow=setTimeout(()=>{if(!ME&&!$('#loginF'))failView('Still connecting to Firebase','The sign-in service has not answered after 15 seconds. Check your internet connection, then reload.').textContent='onAuthStateChanged timeout'},15000);
   AUTH.onAuthStateChanged(async u=>{clearTimeout(slow);
     store.unsubs.forEach(f=>{try{f()}catch(e){}});store.unsubs=[];
-    for(const k of ['products','customers','quotes','staff','settings','allowed'])state[k]={};delete state._deniedShown;
+    for(const k of ['products','customers','quotes','staff','settings','allowed','pos','suppliers'])state[k]={};delete state._deniedShown;
     if(!u){loginView();return}
     ME=(u.email||'').toLowerCase();$('#app').innerHTML='<div class="empty"><h3>Checking your access…</h3></div>';
     let role=null;

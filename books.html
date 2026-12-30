@@ -2634,7 +2634,7 @@ function parseQuoteDeskPayload(text) {
   const customers = Array.isArray(o.customers) ? o.customers : Object.values(o.customers || {});
   return { quotes: quotes.filter(q => q && q.no && q.status !== 'Revised'), products, customers, handoff: o.kind === 'books-handoff' };
 }
-function qdCalc(q) { let sub = 0; (q.lines || []).forEach(l => sub += r2(num(l.qty) * num(l.price) * (1 - num(l.disc) / 100))); sub = r2(sub); const disc = r2(q.discType === 'amt' ? Math.min(sub, num(q.disc)) : sub * num(q.disc) / 100); const net = r2(sub - disc); const vat = r2(net * num(q.vat) / 100); return { sub, disc, net, vat, total: r2(net + vat) }; }
+function qdCalc(q) { let sub = 0, vsub = 0; (q.lines || []).forEach(l => { const a = r2(num(l.qty) * num(l.price) * (1 - num(l.disc) / 100)); sub += a; if (!l.noVat) vsub += a; }); sub = r2(sub); vsub = r2(vsub); const disc = r2(q.discType === 'amt' ? Math.min(sub, num(q.disc)) : sub * num(q.disc) / 100); const net = r2(sub - disc); const vat = r2((sub ? r2(vsub * net / sub) : 0) * num(q.vat) / 100); return { sub, disc, net, vat, total: r2(net + vat) }; }
 const qdNo = (q) => q.no + (q.rev ? ' Rev ' + q.rev : '');
 async function qdMatchContact(cu, created) {
   const name = (cu.name || '').trim(); if (!name) return null; const trn = (cu.trn || '').replace(/\D/g, '');
@@ -2659,7 +2659,7 @@ async function importQuoteDesk(payload, opts) {
     const ct = await qdMatchContact(q.cust || {}, created); if (!ct) { created.skipped.push(qdNo(q) + ' (no customer)'); continue; }
     const c = qdCalc(q); const extra = c.sub ? c.disc / c.sub * 100 : 0; const vat = num(q.vat) >= 5 ? 'SR' : 'ZR';
     const lines = [];
-    for (const l of (q.lines || [])) { const it = await qdMatchItem(l, created); const d1 = num(l.disc); const disc = Math.round((1 - (1 - d1 / 100) * (1 - extra / 100)) * 100 * 10000) / 10000; lines.push({ estCost: l.cost != null && l.cost !== '' ? num(l.cost) : null, itemId: it ? it.id : '', desc: (l.desc || '') + (l.details ? ' – ' + l.details : ''), qty: num(l.qty), price: num(l.price), disc: disc || 0, vat, acc: it ? '' : '4100' }); }
+    for (const l of (q.lines || [])) { const it = await qdMatchItem(l, created); const d1 = num(l.disc); const disc = Math.round((1 - (1 - d1 / 100) * (1 - extra / 100)) * 100 * 10000) / 10000; lines.push({ estCost: l.cost != null && l.cost !== '' ? num(l.cost) : null, itemId: it ? it.id : '', desc: (l.desc || '') + (l.details ? ' – ' + l.details : ''), qty: num(l.qty), price: num(l.price), disc: disc || 0, vat: l.noVat && vat === 'SR' ? 'OS' : vat, acc: it ? '' : '4100' }); }
     const t = q.terms || {};
     const doc = { id: uid(), type: opts.as, no: '', date: opts.as === 'invoice' ? today() : (q.date || today()), status: opts.as === 'quote' ? 'posted' : 'draft', contactId: ct.id, currency: 'AED', rate: 1, emirate: ct.emirate || S.settings.emirate || 'DXB', reference: [q.ref, 'Quote ' + qdNo(q)].filter(Boolean).join(' · '), supplyDate: '', dueDate: opts.as === 'quote' ? addDays(q.date || today(), num(q.validDays) || 15) : addDays(today(), num(ct.terms ?? 30)), lines, notes: [q.subject, q.notes].filter(Boolean).join('\n'), terms: [t.payment ? 'Payment: ' + t.payment : '', t.delivery ? 'Delivery: ' + t.delivery : '', t.warranty ? 'Warranty: ' + t.warranty : ''].filter(Boolean).join('\n') || S.settings.invTerms, fromQuoteDesk: key };
     if (opts.as === 'quote') doc.no = nextNumber('qt');
@@ -2733,21 +2733,22 @@ function fbBoot(cont) {
 function fbSignOut() { if (AUTH) AUTH.signOut(); }
 
 /* ---------- Live sync: Quote Desk → Books ---------- */
-const QD = { customers: null, products: null, quotes: null, issues: [], lastSync: null, synced: 0, busy: false, again: false };
+const QD = { customers: null, products: null, quotes: null, pos: {}, issues: [], lastSync: null, synced: 0, busy: false, again: false };
 function qdSyncStart() {
   const fs = DB; const done = () => { if (QD.customers && QD.products && QD.quotes) qdSchedule(); };
   const err = (e) => { console.warn('Quote Desk sync', e); QD.issues = [['err', 'Cannot read Quote Desk data: ' + (e.code || e.message)]]; if (VIEW.page === 'sales') render(); };
   fs.collection('customers').onSnapshot(s => { QD.customers = {}; s.docs.forEach(d => QD.customers[d.id] = { id: d.id, ...d.data() }); done(); }, err);
   fs.collection('products').onSnapshot(s => { QD.products = {}; s.docs.forEach(d => QD.products[d.id] = { id: d.id, ...d.data() }); done(); }, err);
   fs.collection('quotes').where('kind', '==', 'invoice').onSnapshot(s => { QD.quotes = {}; s.docs.forEach(d => QD.quotes[d.id] = { id: d.id, ...d.data() }); done(); }, err);
+  fs.collection('quotes').where('kind', '==', 'po').onSnapshot(s => { QD.pos = {}; s.docs.forEach(d => QD.pos[d.id] = { id: d.id, ...d.data() }); done(); }, err);
 }
 let qdTimer = null;
 function qdSchedule() { clearTimeout(qdTimer); qdTimer = setTimeout(qdReconcile, 700); }
 const qdKeyNo = (q) => q.no + (q.rev ? ' Rev ' + q.rev : '');
 function qdCalcFull(q) {
-  let sub = 0; (q.lines || []).forEach(l => sub += r2(num(l.qty) * num(l.price) * (1 - num(l.disc) / 100))); sub = r2(sub);
+  let sub = 0, vsub = 0; (q.lines || []).forEach(l => { const a = r2(num(l.qty) * num(l.price) * (1 - num(l.disc) / 100)); sub += a; if (!l.noVat) vsub += a; }); sub = r2(sub); vsub = r2(vsub);
   const disc = r2(q.discType === 'amt' ? Math.min(sub, num(q.disc)) : sub * num(q.disc) / 100); const net = r2(sub - disc);
-  const com = q.docType === 'Commercial Invoice'; const vat = com ? 0 : r2(net * num(q.vat) / 100);
+  const com = q.docType === 'Commercial Invoice'; const vat = com ? 0 : r2((sub ? r2(vsub * net / sub) : 0) * num(q.vat) / 100);
   return { sub, disc, net, vat, total: r2(net + vat + (com ? num(q.freight) + num(q.insurance) : 0)) };
 }
 async function qdEnsureContact(qc) {
@@ -2775,19 +2776,19 @@ async function qdBuildDoc(q, contactRec) {
   const cur = (q.cur && q.cur.code) || 'AED'; const rate = cur === 'AED' ? 1 : (num(q.rate) || rateFor(cur, q.date));
   const com = q.docType === 'Commercial Invoice'; const vat = com || !num(q.vat) ? 'ZR' : 'SR';
   const c = qdCalcFull(q); const extra = c.sub ? c.disc / c.sub * 100 : 0; const lines = [];
-  for (const l of (q.lines || [])) { const it = await qdEnsureItem(l); const d = Math.round((1 - (1 - num(l.disc) / 100) * (1 - extra / 100)) * 1e6) / 1e4; lines.push({ estCost: l.cost != null && l.cost !== '' ? num(l.cost) : null, itemId: it ? it.id : '', desc: (l.desc || (it && it.name) || '') + (l.details ? ' – ' + l.details : ''), qty: num(l.qty), price: num(l.price), disc: d || 0, vat, acc: it ? '' : '4100' }); }
+  for (const l of (q.lines || [])) { const it = await qdEnsureItem(l); const d = Math.round((1 - (1 - num(l.disc) / 100) * (1 - extra / 100)) * 1e6) / 1e4; lines.push({ estCost: l.cost != null && l.cost !== '' ? num(l.cost) : null, itemId: it ? it.id : '', desc: (l.desc || (it && it.name) || '') + (l.details ? ' – ' + l.details : ''), qty: num(l.qty), price: num(l.price), disc: d || 0, vat: l.noVat && vat === 'SR' ? 'OS' : vat, acc: it ? '' : '4100' }); }
   if (com && num(q.freight)) lines.push({ desc: 'Freight', qty: 1, price: num(q.freight), disc: 0, vat: 'ZR', acc: '4100' });
   if (com && num(q.insurance)) lines.push({ desc: 'Insurance', qty: 1, price: num(q.insurance), disc: 0, vat: 'ZR', acc: '4100' });
   const t = q.terms || {};
   return { id: 'qd_' + q.id, type: 'invoice', no: qdKeyNo(q), date: q.date, supplyDate: q.supplyDate || '', dueDate: addDays(q.date, num(q.dueDays)), contactId: contactRec.id, currency: cur, rate, emirate: contactRec.emirate || S.settings.emirate || 'DXB', reference: [q.ref, q.quoteNo ? 'Quote ' + q.quoteNo : '', com ? 'Commercial invoice' : ''].filter(Boolean).join(' · '), lines, notes: q.subject || '', terms: t.payment ? 'Payment: ' + t.payment : '', status: 'posted', fromQuoteDesk: 'QD:' + q.id, source: 'Quote Desk', qdTotal: c.total, qdSig: qdSig(q), qdStatus: q.status, qdPaidAt: q.paidAt || '' };
 }
 const QD_SIGV = 2;
-function qdSig(q) { return JSON.stringify([q.no, q.date, q.supplyDate, q.dueDays, q.cust, q.cur && q.cur.code, q.rate, q.docType, q.discType, q.disc, q.vat, q.freight, q.insurance, q.ref, q.subject, q.terms, q.quoteNo, (q.lines || []).map(l => [l.pid, l.code, l.desc, l.details, l.uom, l.qty, l.price, l.disc])]); }
+function qdSig(q) { return JSON.stringify([q.no, q.date, q.supplyDate, q.dueDays, q.cust, q.cur && q.cur.code, q.rate, q.docType, q.discType, q.disc, q.vat, q.freight, q.insurance, q.ref, q.subject, q.terms, q.quoteNo, (q.lines || []).map(l => [l.pid, l.code, l.desc, l.details, l.uom, l.qty, l.price, l.disc].concat(l.noVat ? ['noVat'] : []))]); }
 const allocatedTo = (docId) => r2(S.data.payments.filter(p => p.status === 'posted').reduce((s, p) => s + (p.allocations || []).filter(a => a.docId === docId).reduce((t, a) => t + num(a.amount), 0), 0));
 async function qdReconcile(force) {
   if (QD.busy) { QD.again = true; return; } QD.busy = true; const issues = []; let n = 0, changed = 0;
   try {
-    for (const c of Object.values(QD.customers)) { if (c.name) await qdEnsureContact({ id: c.id, name: c.name }); }
+    for (const c of Object.values(QD.customers)) { if (c.name && c.role !== 'supplier') await qdEnsureContact({ id: c.id, name: c.name }); }
     const all = Object.values(QD.quotes).filter(q => q.no && q.date && ['Tax Invoice', 'Commercial Invoice'].includes(q.docType || 'Tax Invoice'));
     const groups = {}; all.forEach(q => (groups[q.no] = groups[q.no] || []).push(q));
     for (const no of Object.keys(groups).sort()) {
@@ -2826,6 +2827,7 @@ async function qdReconcile(force) {
       } else if (isLocked(doc.date)) { issues.push(['err', label + ' is dated in a locked period (' + fmtD(doc.date) + '). Not posted – change the date in Quote Desk or unlock the period.']); continue; }
       doc._total = newTotal; await store.save('sales', doc, ex ? 'sync-update' : 'sync'); n++; changed++;
     }
+    changed += await qdSyncPOs(issues);
     S.data.sales.filter(d => d.source === 'Quote Desk' && d.status === 'posted' && Math.abs(calcDoc(d, 'S').total - num(d.qdTotal)) > 0.05).forEach(d => issues.push(['warn', d.no + ': Books total ' + fmt(calcDoc(d, 'S').total) + ' vs Quote Desk ' + fmt(d.qdTotal) + ' (discount rounding).', d.id]));
     QD.issues = issues; QD.synced = n; QD.lastSync = new Date(); QD.changed = changed;
   } catch (e) { console.error(e); QD.issues = [['err', 'Sync stopped: ' + (e.message || e.code)]]; }
@@ -2833,6 +2835,60 @@ async function qdReconcile(force) {
   if (force) { const errs = QD.issues.filter(i => i[0] === 'err').length; toast((changed ? changed + ' invoice(s) updated from Quote Desk' : 'No new changes from Quote Desk') + (errs ? ' · ' + errs + ' need your attention (see the yellow box)' : ''), errs ? 'warn' : 'ok'); }
   if (['sales', 'dashboard'].includes(VIEW.page) && (!VIEW.sub || VIEW.page === 'sales')) render();
   if (QD.again) { QD.again = false; qdSchedule(); }
+}
+
+/* ---------- Purchase orders from Quote Desk (approved POs appear here as POs; convert to a bill when the supplier invoice arrives) ---------- */
+async function qdEnsureSupplier(sp) {
+  if (!sp || !(sp.name || '').trim()) return null; const trn = (sp.trn || '').replace(/\D/g, '');
+  let c = S.data.contacts.find(x => sp.id && x.qdSupId === sp.id) || S.data.contacts.find(x => trn && x.trn === trn) || S.data.contacts.find(x => x.name.trim().toLowerCase() === sp.name.trim().toLowerCase());
+  const fields = { name: sp.name.trim(), address: sp.addr || '', phone: sp.phone || '', email: sp.email || '' }; if (/^\d{15}$/.test(trn)) { fields.trn = trn; fields.vatRegistered = true; }
+  if (c) { const upd = { ...c }; let ch = false; if (sp.id && c.qdSupId !== sp.id) { upd.qdSupId = sp.id; ch = true; } if (!c.isSupplier) { upd.isSupplier = true; ch = true; } Object.entries(fields).forEach(([k, v]) => { if (v && !c[k]) { upd[k] = v; ch = true; } }); if (ch) { await store.save('contacts', upd, 'sync'); c = upd; } return c; }
+  c = { id: 'qdv_' + (sp.id || uid()), qdSupId: sp.id || '', isCustomer: false, isSupplier: true, country: 'AE', emirate: S.settings.emirate || 'DXB', location: 'mainland', currency: 'AED', terms: 30, active: true, vatRegistered: false, trn: '', source: 'Quote Desk', ...fields };
+  await store.save('contacts', c, 'sync'); return c;
+}
+const QD_PO_SYNC = ['Approved', 'Sent', 'Partly received', 'Received'];
+function qdPOSig(q) { return JSON.stringify([q.no, q.date, q.deliveryDate, q.cust, q.cur && q.cur.code, q.rate, q.discType, q.disc, q.vat, q.ref, q.terms, q.jobId, q.notes, q.deliverTo, (q.lines || []).map(l => [l.pid, l.code, l.desc, l.details, l.uom, l.qty, l.price, l.disc, !!l.noVat])]); }
+function qdJobFor(q) {
+  if (!q.jobId || !QD.quotes) return '';
+  const direct = QD.quotes[q.jobId]; const inv = direct && direct.status !== 'Cancelled' ? direct : Object.values(QD.quotes).find(x => x.quoteId === q.jobId && !['Cancelled', 'Revised'].includes(x.status));
+  if (!inv) return '';
+  const d = S.data.sales.find(x => x.type === 'invoice' && x.status === 'posted' && (x.qdId === inv.id || x.id === 'qd_' + inv.id)); return d && !d.jobClosed ? d.id : '';
+}
+async function qdLinkBill(po, jobId) { if (!jobId || !po.converted) return; const b = S.data.purchases.find(d => d.id === po.converted); if (b && !b.jobId && b.status !== 'void' && !isLocked(b.date)) await store.save('purchases', { ...b, jobId }, 'sync-job'); }
+async function qdSyncPOs(issues) {
+  let changed = 0;
+  for (const q of Object.values(QD.pos || {})) {
+    if (!q.no) continue;
+    const id = 'qdpo_' + q.id; const ex = S.data.purchases.find(d => d.id === id);
+    if (q.status === 'Cancelled') {
+      if (ex && ex.status === 'posted' && !ex.converted) { await store.save('purchases', { ...ex, status: 'void', voidReason: 'Cancelled in Quote Desk', voidedAt: new Date().toISOString() }, 'sync-void'); changed++; }
+      else if (ex && ex.converted && ex.status !== 'void') issues.push(['warn', q.no + ' was cancelled in Quote Desk but is already converted to a bill in Books – check the bill.', ex.id]);
+      continue;
+    }
+    if (!QD_PO_SYNC.includes(q.status)) { if (ex && ex.status === 'posted' && !ex.converted && q.status === 'Pending approval') issues.push(['warn', q.no + ' was changed in Quote Desk and is waiting for approval again.', ex.id]); continue; }
+    const jobId = qdJobFor(q); const sig = qdPOSig(q) + '|' + jobId;
+    if (ex && ex.qdSig === sig) { await qdLinkBill(ex, jobId); continue; }
+    if (ex && (ex.converted || ex.status === 'void')) {
+      if (ex.converted && jobId && ex.jobId !== jobId) { await store.save('purchases', { ...ex, jobId, qdSig: sig }, 'sync-job'); await qdLinkBill({ ...ex, jobId }, jobId); }
+      else if (ex.converted) issues.push(['warn', q.no + ' was changed in Quote Desk after it was converted to a bill in Books – check the bill.', ex.id]);
+      continue;
+    }
+    const sup = await qdEnsureSupplier((q.supId && QD.customers && QD.customers[q.supId]) || { ...(q.cust || {}), id: q.supId || '' });
+    if (!sup) { issues.push(['err', q.no + ' has no supplier name.']); continue; }
+    const cur = (q.cur && q.cur.code) || 'AED'; const rate = cur === 'AED' ? 1 : (num(q.rate) || rateFor(cur, q.date));
+    let sub = 0; (q.lines || []).forEach(l => sub += r2(num(l.qty) * num(l.price) * (1 - num(l.disc) / 100))); sub = r2(sub);
+    const disc = r2(q.discType === 'amt' ? Math.min(sub, num(q.disc)) : sub * num(q.disc) / 100); const extra = sub ? disc / sub * 100 : 0;
+    const lines = [];
+    for (const l of (q.lines || [])) { const it = await qdEnsureItem(l); const d = Math.round((1 - (1 - num(l.disc) / 100) * (1 - extra / 100)) * 1e6) / 1e4; lines.push({ itemId: it ? it.id : '', desc: (l.desc || (it && it.name) || '') + (l.details ? ' – ' + l.details : ''), qty: num(l.qty), price: num(l.price), disc: d || 0, vat: l.noVat ? 'OS' : (num(q.vat) ? 'SR' : 'ZR'), acc: it ? '' : '5100' }); }
+    const t = q.terms || {};
+    const doc = { ...(ex || {}), id, type: 'po', no: q.no, date: q.date, dueDate: q.deliveryDate || q.date, status: 'posted', postedAt: (ex && ex.postedAt) || new Date().toISOString(), contactId: sup.id, currency: cur, rate, billKind: 'purchase', supplierInvNo: (ex && ex.supplierInvNo) || '', lines,
+      reference: [q.ref ? 'Supplier quote ' + q.ref : '', q.jobNo ? 'Job ' + q.jobNo + (q.jobCust ? ' (' + q.jobCust + ')' : '') : ''].filter(Boolean).join(' · '),
+      notes: [q.notes, q.deliverTo ? 'Deliver to: ' + q.deliverTo.replace(/\n/g, ', ') : ''].filter(Boolean).join('\n'),
+      terms: [t.payment ? 'Payment: ' + t.payment : '', t.delivery ? 'Delivery: ' + t.delivery : ''].filter(Boolean).join('\n'),
+      source: 'Quote Desk', fromQuoteDesk: 'QDPO:' + q.no, qdId: q.id, qdSig: sig, jobId: jobId || '', converted: (ex && ex.converted) || false };
+    doc._total = calcDoc(doc, 'P').total; await store.save('purchases', doc, ex ? 'sync-update' : 'sync'); changed++;
+  }
+  return changed;
 }
 /* ---------- Write-back: Books → Quote Desk (paid status, balance and job closed) ---------- */
 let qdWBTimer = null, qdWBBusy = false;
@@ -2851,6 +2907,13 @@ async function qdWriteBack() {
       if (!Object.keys(upd).length) continue;
       const at = new Date().toISOString(); if (what.length) upd.log = [...(q.log || []), { at, by: S.user.name || 'CityCube Books', what: 'CityCube Books: ' + what.join(', ') }].slice(-30);
       try { await DB.collection('quotes').doc(q.id).set(upd, { merge: true }); } catch (e) { console.warn('Quote Desk write-back failed', e); if (e && e.code === 'permission-denied') { toast('Books could not update Quote Desk (permission). Check that admins can edit quotes in the Firestore rules.', 'err'); break; } }
+    }
+    for (const q of Object.values(QD.pos || {})) {
+      if (!q.no) continue; const d = S.data.purchases.find(x => x.id === 'qdpo_' + q.id); if (!d) continue;
+      const bill = d.converted ? S.data.purchases.find(b => b.id === d.converted && b.status === 'posted') : null; const billed = !!bill, billNo = bill ? (bill.no || '') : '';
+      if (!!q.booksBilled === billed && (q.booksBillNo || '') === billNo) continue;
+      const at = new Date().toISOString(); const upd = { booksBilled: billed, booksBillNo: billNo, log: [...(q.log || []), { at, by: S.user.name || 'CityCube Books', what: billed ? 'CityCube Books: supplier bill ' + billNo + ' recorded' : 'CityCube Books: bill removed' }].slice(-30) };
+      try { await DB.collection('quotes').doc(q.id).set(upd, { merge: true }); } catch (e) { console.warn('Quote Desk PO write-back failed', e); break; }
     }
   } finally { qdWBBusy = false; }
 }
