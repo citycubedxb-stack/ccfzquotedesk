@@ -1317,6 +1317,13 @@ function docEditor(m, side) {
 }
 function docActions(d, side, isNew) {
   const b = [];
+  if (d.source === 'Quote Desk' && d.type === 'po') { // a PO issued in Quote Desk: convert it to a bill when the supplier invoice arrives
+    const cb = d.converted && byId('purchases', d.converted);
+    if (d.status === 'posted' && (!cb || cb.status === 'void')) b.push('<button class="btn primary" data-act="convert">Convert to bill</button>');
+    else if (cb) b.push(`<button class="btn" data-act="openbill">Open bill ${esc(cb.no || '(draft)')}</button>`);
+    b.push(`<a class="btn" href="${typeof QUOTE_DESK_URL !== 'undefined' ? QUOTE_DESK_URL : '#'}" title="Print and send it from Quote Desk on the company letterhead">Print in Quote Desk ↗</a>`);
+    return b.join('');
+  }
   if (d.source === 'Quote Desk') {
     if (d.status === 'posted' && openAmount(d) > 0.005) b.push('<button class="btn primary" data-act="pay">Record receipt</button>');
     if (d.status === 'posted') b.push('<button class="btn" data-act="credit">Create credit note</button>');
@@ -1333,7 +1340,7 @@ function docActions(d, side, isNew) {
     if (d.type === 'invoice') b.push('<button class="btn" data-act="credit">Create credit note</button>');
     if (d.type === 'bill') b.push('<button class="btn" data-act="debit">Create debit note</button>');
     if (d.type === 'quote' && !d.converted) b.push('<button class="btn primary" data-act="convert">Convert to tax invoice</button>');
-    if (d.type === 'po' && !d.converted) b.push('<button class="btn primary" data-act="convert">Convert to bill</button>');
+    if (d.type === 'po' && (!d.converted || !byId('purchases', d.converted) || byId('purchases', d.converted).status === 'void')) b.push('<button class="btn primary" data-act="convert">Convert to bill</button>');
     if (side === 'P' && ['bill', 'debit', 'po'].includes(d.type)) b.push('<button class="btn" data-act="unpost">Revert to draft</button>');
     if (side === 'S' && ['quote'].includes(d.type)) b.push('<button class="btn" data-act="unpost">Revert to draft</button>');
     b.push('<button class="btn danger ghost" data-act="void">Void</button>');
@@ -1379,6 +1386,7 @@ function bindDocActions(d0, side, isNew, coll) {
   const getD = () => { const d = JSON.parse(JSON.stringify(d0)); $$('.docform > .grid4 [data-k], .docbottom [data-k]').forEach(el => { d[el.dataset.k] = el.type === 'checkbox' ? el.checked : el.value.trim(); }); $$('#lines tbody tr[data-i]').forEach((tr, i) => { $$('[data-l]', tr).forEach(el => d.lines[i][el.dataset.l] = el.value); }); d.rate = num(d.rate) || 1; return d; };
   $$('[data-act]').forEach(b => b.onclick = async () => {
     const act = b.dataset.act; const d = getD(); const T = DOCTYPES[side][d.type];
+    if (act === 'openbill') { go('purchases', 'edit', d.converted); return; }
     if ((act === 'post' || act === 'postnew' || act === 'save') && d.type === 'bill') lsSet('lastPay-' + billKind(d), d.paidFrom || '');
     if (act === 'save') { const v = validateDoc(d, side, false); if (!d.contactId && !(side === 'P' && d.paidFrom)) { toast(v.errs[0], 'err'); return; } d.status = 'draft'; d._total = v.c.total; await store.save(coll, d); VIEW.params._draft = null; toast('Draft saved'); go(VIEW.page, 'edit', d.id); }
     if (act === 'post' || act === 'postnew') {
@@ -1399,7 +1407,7 @@ function bindDocActions(d0, side, isNew, coll) {
     }
     if (act === 'pay') go('banking', 'edit', null, { kind: side === 'S' ? 'receipt' : 'payment', contactId: d.contactId, allocate: d.id });
     if (act === 'credit' || act === 'debit') { const n = JSON.parse(JSON.stringify(byId(coll, d.id))); ['fromQuoteDesk', 'source', 'qdSig', 'qdTotal', 'qdStatus', 'qdPaidAt'].forEach(k => delete n[k]); Object.assign(n, { id: uid(), type: act, no: '', status: 'draft', againstId: d.id, date: today(), createdAt: null, updatedAt: null, postedAt: null, reason: '', returnStock: true, paidFrom: '', converted: false }); go(VIEW.page, 'edit', null, { _draft: n }); }
-    if (act === 'convert') { const src = byId(coll, d.id); const n = JSON.parse(JSON.stringify(src)); Object.assign(n, { id: uid(), type: side === 'S' ? 'invoice' : 'bill', no: '', status: 'draft', date: today(), dueDate: addDays(today(), num((contact(src.contactId) || {}).terms ?? 30)), fromId: src.id, createdAt: null, updatedAt: null, terms: S.settings.invTerms }); src.converted = n.id; await store.save(coll, src, 'convert'); go(VIEW.page, 'edit', null, { _draft: n }); }
+    if (act === 'convert') { const src = byId(coll, d.id); const n = JSON.parse(JSON.stringify(src)); Object.assign(n, { id: uid(), type: side === 'S' ? 'invoice' : 'bill', no: '', status: 'draft', date: today(), dueDate: addDays(today(), num((contact(src.contactId) || {}).terms ?? 30)), fromId: src.id, createdAt: null, updatedAt: null, terms: S.settings.invTerms }); ['source', 'fromQuoteDesk', 'qdId', 'qdSig', 'qdSigV', 'qdRev', 'qdStatus', 'qdTotal', 'qdPaidAt', 'converted', 'postedAt', 'voidReason', 'voidedAt', '_total'].forEach(k => delete n[k]); if (side === 'P') n.supplierInvNo = ''; src.converted = n.id; await store.save(coll, src, 'convert'); go(VIEW.page, 'edit', null, { _draft: n }); }
     if (act === 'dup') { const n = JSON.parse(JSON.stringify(byId(coll, d.id))); Object.assign(n, { id: uid(), no: '', status: 'draft', date: today(), createdAt: null, updatedAt: null, postedAt: null, converted: false, voidReason: '' }); go(VIEW.page, 'edit', null, { _draft: n }); }
     if (act === 'pdf' || act === 'html') { const saved = byId(coll, d.id) || d; const html = docPrintHTML(saved, side); const name = (saved.no || 'draft').replace(/[^\w\-]/g, '_'); if (act === 'html') downloadFile(name + '.html', printableHTML(html, saved.no)); else { const host = document.createElement('div'); host.innerHTML = `<style>${PRINT_CSS}</style>` + html; await exportPDF(host, name, 'portrait', true); host.remove(); } }
     if (act === 'xml') downloadFile((d.no || 'invoice').replace(/[^\w\-]/g, '_') + '.xml', ublXML(byId(coll, d.id)));
